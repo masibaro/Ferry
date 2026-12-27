@@ -2,6 +2,7 @@ package com.ferry.sftp;
 
 import com.ferry.sftp.net.Paths;
 import com.ferry.sftp.net.RemoteClient;
+import com.ferry.sftp.net.RemoteEntry;
 
 import org.apache.commons.compress.archivers.sevenz.SevenZArchiveEntry;
 import org.apache.commons.compress.archivers.sevenz.SevenZFile;
@@ -11,8 +12,10 @@ import org.apache.commons.compress.compressors.bzip2.BZip2CompressorInputStream;
 import org.tukaani.xz.XZInputStream;
 
 import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -20,14 +23,18 @@ import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Enumeration;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
+import java.util.function.Consumer;
 import java.util.zip.CRC32;
 import java.util.zip.CheckedInputStream;
 import java.util.zip.GZIPInputStream;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipException;
 import java.util.zip.ZipFile;
+import java.util.zip.ZipOutputStream;
 
 final class ArchiveFiles {
     static final long BYTE_LIMIT = 20L << 30;
@@ -53,6 +60,48 @@ final class ArchiveFiles {
     static String folderName(String name) {
         String base = name.substring(0, name.length() - suffix(name).length());
         return Paths.isFileName(base) && base.indexOf('\\') < 0 ? base : "압축 풀기";
+    }
+
+    static void writeZip(File file, RemoteClient client, List<RemoteEntry> entries,
+                         RemoteClient.Progress progress, Consumer<String> current) throws IOException {
+        Budget budget = new Budget(BYTE_LIMIT, progress);
+        Set<String> names = new HashSet<>();
+        byte[] buffer = new byte[64 * 1024];
+        try (ZipOutputStream zip = new ZipOutputStream(new BufferedOutputStream(new FileOutputStream(file)))) {
+            for (RemoteEntry selected : entries) {
+                if (!progress.update(0)) throw new RemoteClient.Cancelled();
+                RemoteEntry entry = client.stat(selected.path);
+                if (entry == null) throw new IOException("선택한 항목을 찾을 수 없어요: " + selected.name);
+                writeZipEntry(zip, client, entry, entry.name, 1, names, budget, current, buffer);
+            }
+        }
+    }
+
+    private static void writeZipEntry(ZipOutputStream zip, RemoteClient client, RemoteEntry entry, String path,
+                                      int depth, Set<String> names, Budget budget, Consumer<String> current,
+                                      byte[] buffer) throws IOException {
+        if (!budget.check.update(0)) throw new RemoteClient.Cancelled();
+        if (entry.link) throw new IOException("링크는 압축할 수 없어요: " + path);
+        if (++budget.entries > ENTRY_LIMIT || (!entry.dir && entry.size > budget.remaining)) throw tooLarge();
+        if (!Paths.isFileName(entry.name) || entry.name.indexOf('\\') >= 0 || depth > 64 || path.length() > 4096
+                || (depth == 1 && path.length() >= 2 && path.charAt(1) == ':')) throw unsafe();
+        if (!names.add(path)) throw new IOException("압축 파일에 같은 경로가 있어요: " + path);
+        current.accept(path);
+        zip.putNextEntry(new ZipEntry(entry.dir ? path + "/" : path));
+        if (entry.dir) {
+            zip.closeEntry();
+            for (RemoteEntry child : client.list(entry.path)) {
+                writeZipEntry(zip, client, child, path + "/" + child.name, depth + 1, names, budget, current, buffer);
+            }
+        } else {
+            try (InputStream input = budget.wrap(client.open(entry.path, 0))) {
+                for (int n; (n = input.read(buffer)) != -1;) {
+                    zip.write(buffer, 0, n);
+                    if (!budget.check.update(n)) throw new RemoteClient.Cancelled();
+                }
+            }
+            zip.closeEntry();
+        }
     }
 
     static void read(File file, String name, RemoteClient.Progress check, Sink sink) throws IOException {

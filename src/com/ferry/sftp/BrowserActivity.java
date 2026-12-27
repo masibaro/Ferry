@@ -1261,6 +1261,9 @@ public class BrowserActivity extends Activity {
             selecting = true;
             refreshSelection();
         });
+        if (!sel.isEmpty() && cwd != null) {
+            s.item(R.drawable.ic_file, "ZIP으로 압축하기", false, () -> promptZip(sel));
+        }
         if (sel.size() == 1) {
             final RemoteEntry e = sel.get(0);
             if (MediaPreview.supports(e)) s.item(R.drawable.ic_file, "파일 작업", false, () -> fileSheet(e));
@@ -1410,6 +1413,40 @@ public class BrowserActivity extends Activity {
     private void openPdf(RemoteEntry e) {
         startActivity(new Intent(this, PdfActivity.class).putExtra("id", server.id)
                 .putExtra("path", e.path).putExtra("name", e.name).putExtra("size", e.size));
+    }
+
+    private void promptZip(List<RemoteEntry> items) {
+        final String dest = cwd;
+        String suggestion = items.size() == 1 ? items.get(0).name + ".zip" : "압축 파일.zip";
+        Ui.prompt(this, "ZIP 파일 이름", suggestion, "압축하기", name -> {
+            if (!Paths.isFileName(name) || name.indexOf('\\') >= 0) {
+                Ui.toast(this, "사용할 수 없는 파일 이름이에요");
+                return;
+            }
+            String zipName = name.toLowerCase(Locale.ROOT).endsWith(".zip") ? name : name + ".zip";
+            if (runTask("ZIP 압축", zipName, t -> {
+                t.historyName = zipName;
+                RemoteClient client = App.connected(this, server);
+                File tmp = CacheFiles.temp(this, "zip-create-", ".zip");
+                try {
+                    RemoteClient.Progress progress = bytes -> {
+                        t.done += bytes;
+                        return !t.cancel;
+                    };
+                    ArchiveFiles.writeZip(tmp, client, items, progress, path -> t.current = path);
+                    String target = unique(client, dest, zipName);
+                    t.historyName = Paths.name(target);
+                    t.current = t.historyName;
+                    t.done = 0;
+                    t.total = tmp.length();
+                    try (InputStream input = new java.io.FileInputStream(tmp)) {
+                        RemoteClient.uploadEntry(input, client, target, null, progress);
+                    }
+                } finally {
+                    CacheFiles.remove(tmp);
+                }
+            }, true)) clearSelection();
+        });
     }
 
     private void confirmUnzip(final RemoteEntry e) {

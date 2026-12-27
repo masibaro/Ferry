@@ -5,6 +5,7 @@ import android.content.*; import java.io.*; import java.util.zip.*; import java.
 import com.ferry.sftp.net.*; import static org.junit.Assert.*;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import org.apache.commons.compress.archivers.sevenz.SevenZArchiveEntry;
@@ -50,6 +51,62 @@ public class UnzipTest {
     assertFalse(new File(root, "evil").exists());
     assertEquals(0, root.list((dir, name) -> name.startsWith("Ferry-transfer-")).length);
     service.destroy();
+  }
+
+  @Test public void selectionMenuCreatesZipWithoutOverwritingExistingArchive() throws Exception {
+    Context context = RuntimeEnvironment.getApplication();
+    App.drop(Server.LOCAL_ID);
+    File root = new File(Store.get(context).server(Server.LOCAL_ID).startPath);
+    File folder = new File(root, "자료");
+    assertTrue(new File(folder, "empty").mkdirs());
+    Files.write(new File(folder, "한글.txt").toPath(), new byte[]{1, 2});
+    Files.write(new File(root, "note.txt").toPath(), new byte[]{3});
+    File existing = new File(root, "backup.zip");
+    Files.write(existing.toPath(), new byte[]{4});
+
+    var browser = Robolectric.buildActivity(BrowserActivity.class, new Intent().putExtra("id", "local")).setup();
+    var service = Robolectric.buildService(TransferService.class).create().startCommand(0, 1);
+    try {
+      BrowserActivity activity = browser.get();
+      var entries = BrowserActivity.class.getDeclaredField("entries");
+      entries.setAccessible(true);
+      for (int i = 0; i < 50 && ((java.util.List<?>) entries.get(activity)).size() < 3; i++) wait(1);
+      var select = BrowserActivity.class.getDeclaredField("selected");
+      select.setAccessible(true);
+      @SuppressWarnings("unchecked") java.util.Set<String> selected = (java.util.Set<String>) select.get(activity);
+      selected.add(folder.getPath());
+      selected.add(new File(root, "note.txt").getPath());
+      Method menu = BrowserActivity.class.getDeclaredMethod("selectionMore");
+      menu.setAccessible(true);
+      menu.invoke(activity);
+      android.view.View sheet = org.robolectric.shadows.ShadowDialog.getLatestDialog().getWindow().getDecorView();
+      ArrayList<android.view.View> matches = new ArrayList<>();
+      sheet.findViewsWithText(matches, "ZIP으로 압축하기", android.view.View.FIND_VIEWS_WITH_TEXT);
+      assertEquals(1, matches.size());
+      assertTrue(((android.view.View) matches.get(0).getParent()).performClick());
+      android.view.View dialog = org.robolectric.shadows.ShadowDialog.getLatestDialog().getWindow().getDecorView();
+      matches.clear();
+      dialog.findViewsWithText(matches, "압축 파일.zip", android.view.View.FIND_VIEWS_WITH_TEXT);
+      assertEquals(1, matches.size());
+      ((android.widget.EditText) matches.get(0)).setText("backup");
+      matches.clear();
+      dialog.findViewsWithText(matches, "압축하기", android.view.View.FIND_VIEWS_WITH_TEXT);
+      assertEquals(1, matches.size());
+      assertTrue(matches.get(0).performClick());
+
+      File created = new File(root, "backup (1).zip");
+      for (int i = 0; i < 50 && !created.isFile(); i++) wait(1);
+      try (ZipFile zip = new ZipFile(created)) {
+        assertTrue(zip.getEntry("자료/empty/").isDirectory());
+        assertArrayEquals(new byte[]{1, 2}, zip.getInputStream(zip.getEntry("자료/한글.txt")).readAllBytes());
+        assertArrayEquals(new byte[]{3}, zip.getInputStream(zip.getEntry("note.txt")).readAllBytes());
+      }
+      assertArrayEquals(new byte[]{4}, Files.readAllBytes(existing.toPath()));
+      assertArrayEquals(new byte[]{3}, Files.readAllBytes(new File(root, "note.txt").toPath()));
+    } finally {
+      service.destroy();
+      browser.destroy();
+    }
   }
 
   @Test public void extractsSevenZAndCompressedTarWithNestedPaths() throws Exception {
