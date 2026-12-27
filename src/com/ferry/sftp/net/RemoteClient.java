@@ -101,7 +101,15 @@ public abstract class RemoteClient implements Closeable {
         publish(dst, target, null, replace, progress, staged -> dst.upload(input, staged, progress), () -> {});
     }
 
-    private interface Stage {
+    public static void publishDirectory(RemoteClient dst, String target, Progress progress, Stage stage)
+            throws IOException {
+        publish(dst, target, null, null, progress, path -> {
+            dst.mkdir(path);
+            stage.write(path);
+        }, () -> {});
+    }
+
+    public interface Stage {
         void write(String path) throws IOException;
     }
 

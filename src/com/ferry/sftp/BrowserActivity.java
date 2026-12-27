@@ -1360,7 +1360,9 @@ public class BrowserActivity extends Activity {
         if (isPdf(e)) s.item(R.drawable.ic_file, "PDF 열기", false, () -> openPdf(e));
         if (isText(e) || isEpub(e)) s.item(R.drawable.ic_file, isEpub(e) ? "EPUB 읽기" : "텍스트 열기", false, () -> openReader(e));
         if (!e.dir && !isText(e) && !isEpub(e)) s.item(R.drawable.ic_file, "텍스트 파일로 열기", false, () -> openAsText(e));
-        if (isZip(e)) s.item(R.drawable.ic_download, "압축 풀기", false, () -> confirmUnzip(e));
+        if (!e.dir && !ArchiveFiles.suffix(e.name).isEmpty()) {
+            s.item(R.drawable.ic_download, "압축 풀기", false, () -> confirmUnzip(e));
+        }
         if (Paths.isMedia(e.name)) s.item(R.drawable.ic_play, "앱에서 바로 재생", false, () -> stream(e, true));
         s.item(R.drawable.ic_link, "다른 앱으로 스트리밍", false, () -> stream(e, false));
         s.item(R.drawable.ic_share, "공유", false, () -> shareSheet(one));
@@ -1405,17 +1407,13 @@ public class BrowserActivity extends Activity {
                 .putExtra("path", e.path).putExtra("name", e.name).putExtra("size", e.size));
     }
 
-    private static boolean isZip(RemoteEntry e) {
-        return !e.dir && e.name.toLowerCase(Locale.ROOT).endsWith(".zip");
-    }
-
     private void openPdf(RemoteEntry e) {
         startActivity(new Intent(this, PdfActivity.class).putExtra("id", server.id)
                 .putExtra("path", e.path).putExtra("name", e.name).putExtra("size", e.size));
     }
 
     private void confirmUnzip(final RemoteEntry e) {
-        String base = e.name.substring(0, e.name.length() - 4);
+        String base = ArchiveFiles.folderName(e.name);
         LinearLayout box = Ui.card(this);
         box.setPadding(Ui.dp(20), Ui.dp(18), Ui.dp(20), Ui.dp(14));
         final android.app.Dialog d = Ui.dialog(this, box, false);
@@ -1433,73 +1431,48 @@ public class BrowserActivity extends Activity {
         d.show();
     }
 
-    private static java.util.zip.ZipFile openZip(File f) throws IOException {
-        try {
-            return new java.util.zip.ZipFile(f, java.nio.charset.StandardCharsets.UTF_8);
-        } catch (java.util.zip.ZipException | IllegalArgumentException utf8) {
-            return new java.util.zip.ZipFile(f, java.nio.charset.Charset.forName("EUC-KR"));
-        }
-    }
-
     private void unzip(final RemoteEntry e) {
         final String dest = cwd;
-        final long limit = 20L << 30;
-        runTask("압축 풀기", t -> {
+        runTask("압축 풀기", e.name, t -> {
+            if (e.size > ArchiveFiles.BYTE_LIMIT) throw new IOException("압축 파일이 너무 커요");
             RemoteClient c = App.connected(this, server);
-            File tmp = CacheFiles.temp(this, "unzip-", ".zip");
+            File tmp = CacheFiles.temp(this, "archive-", ".tmp");
             try {
-                t.count = 1;
-                t.idx = 1;
                 t.current = e.name;
                 t.total = e.size;
                 try (InputStream in = c.open(e.path, 0); OutputStream out = new FileOutputStream(tmp)) {
-                    pump(in, out, t);
-                }
-                try (java.util.zip.ZipFile zip = openZip(tmp)) {
-                    List<java.util.zip.ZipEntry> entries = new ArrayList<>();
-                    long total = 0;
-                    for (java.util.Enumeration<? extends java.util.zip.ZipEntry> en = zip.entries(); en.hasMoreElements();) {
-                        java.util.zip.ZipEntry ze = en.nextElement();
-                        entries.add(ze);
-                        total += Math.max(0, ze.getSize());
+                    byte[] buf = new byte[64 * 1024];
+                    for (int n; (n = in.read(buf)) != -1;) {
+                        if (t.cancel) throw new RemoteClient.Cancelled();
+                        if (n > ArchiveFiles.BYTE_LIMIT - t.done) throw new IOException("압축 파일이 너무 커요");
+                        out.write(buf, 0, n);
+                        t.done += n;
                     }
-                    if (entries.size() > 100000 || total > limit) throw new IOException("압축 파일이 너무 커요");
-                    t.count = entries.size();
-                    t.total = total;
-                    t.done = 0;
-                    String root = unique(c, dest, e.name.substring(0, e.name.length() - 4));
-                    c.mkdir(root);
+                }
+                t.total = 0;
+                t.done = 0;
+                String target = unique(c, dest, ArchiveFiles.folderName(e.name));
+                RemoteClient.Progress prog = d -> {
+                    t.done += d;
+                    return !t.cancel;
+                };
+                RemoteClient.publishDirectory(c, target, prog, root -> {
                     Set<String> made = new HashSet<>();
                     made.add(root);
-                    RemoteClient.Progress prog = d -> {
-                        t.done += d;
-                        return !t.cancel;
-                    };
-                    int i = 0;
-                    for (java.util.zip.ZipEntry ze : entries) {
-                        if (t.cancel) throw new RemoteClient.Cancelled();
-                        t.idx = ++i;
-                        List<String> parts = new ArrayList<>();
-                        for (String part : ze.getName().replace('\\', '/').split("/")) {
-                            if (part.isEmpty() || part.equals(".")) continue;
-                            if (part.equals("..") || !Paths.isFileName(part)) throw new IOException("안전하지 않은 경로가 있어요: " + ze.getName());
-                            parts.add(part);
-                        }
-                        if (parts.isEmpty()) continue;
+                    ArchiveFiles.read(tmp, e.name, prog, (parts, directory, data) -> {
+                        t.current = String.join("/", parts);
                         String dir = root;
-                        int folders = ze.isDirectory() ? parts.size() : parts.size() - 1;
+                        int folders = directory ? parts.size() : parts.size() - 1;
                         for (int k = 0; k < folders; k++) {
                             dir = Paths.join(dir, parts.get(k));
-                            if (made.add(dir) && !c.exists(dir)) c.mkdir(dir);
+                            if (made.add(dir)) {
+                                if (made.size() > 100_001) throw new IOException("압축 파일에 폴더가 너무 많아요");
+                                c.mkdir(dir);
+                            }
                         }
-                        if (ze.isDirectory()) continue;
-                        String name = parts.get(parts.size() - 1);
-                        t.current = name;
-                        try (InputStream in = zip.getInputStream(ze)) {
-                            c.upload(in, unique(c, dir, name), prog);
-                        }
-                    }
-                }
+                        if (!directory) c.upload(data, unique(c, dir, parts.get(parts.size() - 1)), prog);
+                    });
+                });
                 App.ui(() -> Ui.toast(this, "압축을 풀었어요"));
             } finally {
                 CacheFiles.remove(tmp);

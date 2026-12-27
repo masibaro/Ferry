@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 mkdir -p libs
 tmp=$(mktemp -d)
-trap 'rm -f "$tmp/artifact" "$tmp/pdfbox.aar" "$tmp/android-v52.jar"; rmdir "$tmp"' EXIT
+trap 'rm -f "$tmp/artifact" "$tmp/pdfbox.aar"; rmdir "$tmp"' EXIT
 
 fetch() {
     local path=$1 checksum=$2 destination=$3
@@ -23,25 +23,18 @@ fetch commons-net/commons-net/3.11.1/commons-net-3.11.1.jar \
     3bb861274992dba5487de328303745b7085de72694b63a3300be1e057144311e libs/commons-net-3.11.1.jar
 fetch org/bouncycastle/bcprov-jdk18on/1.78.1/bcprov-jdk18on-1.78.1.jar \
     add5915e6acfc6ab5836e1fd8a5e21c6488536a8c1f21f386eeb3bf280b702d7 libs/bcprov-jdk18on-1.78.1.jar
-fetch net/orfjackal/retrolambda/retrolambda/2.5.7/retrolambda-2.5.7.jar \
-    590ad5ddefd57f47245f5470d24431b5bf2384086f8966c17545289efbe6b12e libs/retrolambda-2.5.7.jar
+fetch org/apache/commons/commons-compress/1.28.0/commons-compress-1.28.0.jar \
+    e1522945218456f3649a39bc4afd70ce4bd466221519dba7d378f2141a4642ca libs/commons-compress-1.28.0.jar
+fetch commons-io/commons-io/2.20.0/commons-io-2.20.0.jar \
+    df90bba0fe3cb586b7f164e78fe8f8f4da3f2dd5c27fa645f888100ccc25dd72 libs/commons-io-2.20.0.jar
+fetch org/apache/commons/commons-lang3/3.18.0/commons-lang3-3.18.0.jar \
+    4eeeae8d20c078abb64b015ec158add383ac581571cddc45c68f0c9ae0230720 libs/commons-lang3-3.18.0.jar
+fetch commons-codec/commons-codec/1.19.0/commons-codec-1.19.0.jar \
+    5c3881e4f556855e9c532927ee0c9dfde94cc66760d5805c031a59887070af5f libs/commons-codec-1.19.0.jar
+fetch org/tukaani/xz/1.10/xz-1.10.jar \
+    95c63c1a55b22dd6453890a419cc1a640f790bbf7d8ae82db1e30aefefb08888 libs/xz-1.10.jar
 fetch com/tom-roush/pdfbox-android/2.0.27.0/pdfbox-android-2.0.27.0.aar \
     30277f879cfd571db2a137582c95516a0d4ea6778e945519bc58ca93d57d88c7 "$tmp/pdfbox.aar"
 unzip -p "$tmp/pdfbox.aar" classes.jar > libs/pdfbox-android-2.0.27.0.jar
 unzip -oq "$tmp/pdfbox.aar" 'assets/*'
 
-# Retrolambda only reads these stub headers for type resolution; this JAR isn't packaged.
-python3 - "$tmp/android-v52.jar" <<'PY'
-import sys
-from zipfile import ZIP_DEFLATED, ZipFile
-
-with ZipFile("libs/android-all-14-robolectric-10818077.jar") as source:
-    with ZipFile(sys.argv[1], "w", compression=ZIP_DEFLATED) as target:
-        for name in source.namelist():
-            if name.endswith(".class"):
-                data = source.read(name)
-                if int.from_bytes(data[6:8], "big") > 52:
-                    data = data[:6] + b"\x00\x34" + data[8:]
-                target.writestr(name, data)
-PY
-mv "$tmp/android-v52.jar" libs/android-v52.jar
