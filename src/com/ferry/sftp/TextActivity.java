@@ -5,6 +5,8 @@ import android.content.SharedPreferences;
 import android.graphics.Color;
 import android.os.Bundle;
 import android.text.Layout;
+import android.text.InputFilter;
+import android.text.InputType;
 import android.text.SpannableString;
 import android.text.Spanned;
 import android.text.style.BackgroundColorSpan;
@@ -15,6 +17,8 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.widget.AbsListView;
 import android.widget.BaseAdapter;
+import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ListView;
 import android.widget.TextView;
@@ -25,11 +29,6 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.nio.ByteBuffer;
-import java.nio.charset.CharacterCodingException;
-import java.nio.charset.Charset;
-import java.nio.charset.CodingErrorAction;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
@@ -68,6 +67,13 @@ public class TextActivity extends Activity {
     private android.view.GestureDetector taps;
     private int matchStart = -1, matchEnd;
     private String lastSearch = "";
+    private FrameLayout screen;
+    private LinearLayout reader, editorPanel;
+    private EditText editor;
+    private TextView saveButton, editorStatus;
+    private TextDocument document;
+    private boolean saving, staleDraft;
+    private int editOffset;
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -99,12 +105,14 @@ public class TextActivity extends Activity {
             try {
                 temp = Fetch.toCache(this, server, path, LIMIT, ".txt", () -> closed, loadBar::update);
                 byte[] data = readAll(temp);
-                String text = normalize(decode(data));
+                TextDocument.Decoded decoded = TextDocument.decode(data);
+                String text = normalize(decoded.text);
                 int[] offsets = splitOffsets(text);
                 App.ui(() -> {
                     if (closed) return;
                     starts = offsets;
                     full = text;
+                    document = decoded.editable;
                     loadBar.end();
                     status.setVisibility(View.GONE);
                     ((BaseAdapter) list.getAdapter()).notifyDataSetChanged();
@@ -113,6 +121,11 @@ public class TextActivity extends Activity {
                     reading.startReading(server.id, path, percent(offset), "text");
                     showMode(offset);
                     updateTitle();
+                    if (state != null && state.containsKey("editDraft")) {
+                        String draft = state.getString("editDraft", full);
+                        staleDraft = document == null || !document.matches(state.getByteArray("editFingerprint"));
+                        openEditor(draft, state.getInt("editSelectionStart"), state.getInt("editSelectionEnd"), offset);
+                    }
                 });
             } catch (IOException | RuntimeException | OutOfMemoryError e) {
                 App.ui(() -> {
@@ -190,25 +203,7 @@ public class TextActivity extends Activity {
     }
 
     static String decode(byte[] b) {
-        if (b.length >= 3 && (b[0] & 0xFF) == 0xEF && (b[1] & 0xFF) == 0xBB && (b[2] & 0xFF) == 0xBF) {
-            return new String(b, 3, b.length - 3, StandardCharsets.UTF_8);
-        }
-        if (b.length >= 2 && (b[0] & 0xFF) == 0xFF && (b[1] & 0xFF) == 0xFE) {
-            return new String(b, 2, b.length - 2, StandardCharsets.UTF_16LE);
-        }
-        if (b.length >= 2 && (b[0] & 0xFF) == 0xFE && (b[1] & 0xFF) == 0xFF) {
-            return new String(b, 2, b.length - 2, StandardCharsets.UTF_16BE);
-        }
-        String[] tries = {"UTF-8", "x-windows-949", "EUC-KR"};
-        for (String cs : tries) {
-            try {
-                return Charset.forName(cs).newDecoder().onMalformedInput(CodingErrorAction.REPORT)
-                        .onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(b)).toString();
-            } catch (CharacterCodingException | RuntimeException ignored) {
-                // try the next charset
-            }
-        }
-        return new String(b, StandardCharsets.ISO_8859_1);
+        return TextDocument.decode(b).text;
     }
 
     static List<String> split(String text) {
@@ -287,6 +282,16 @@ public class TextActivity extends Activity {
             applyTheme();
         }));
         bar.addView(Ui.barButton(this, "서식", "글자 크기, 간격, 여백 설정", v -> fmt.show(this, this::applyFormat)));
+        bar.addView(Ui.barButton(this, "편집", "텍스트 편집", v -> {
+            if (full == null) {
+                Ui.toast(this, "파일을 먼저 열어 주세요");
+            } else if (document == null) {
+                Ui.toast(this, "128KB 이하의 지원되는 일반 텍스트만 편집할 수 있어요");
+            } else {
+                int offset = currentOffset();
+                openEditor(full, offset, offset, offset);
+            }
+        }));
         bar.addView(Ui.barButton(this, "⋮", "읽기 도구", v -> ReaderTools.show(this, full != null,
                 this::turn, this::bookmarks, this::search, this::goToProgress, () -> setFullscreen(true))));
         topBar = AdaptiveLayout.readerBar(bar);
@@ -369,7 +374,10 @@ public class TextActivity extends Activity {
         loadBar = new LoadBar(this, THEMES[theme][1]);
         body.addView(loadBar, new android.widget.FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
         root.addView(body, new LinearLayout.LayoutParams(-1, 0, 1));
-        setContentView(root);
+        reader = root;
+        screen = new FrameLayout(this);
+        screen.addView(reader, new FrameLayout.LayoutParams(-1, -1));
+        setContentView(screen);
         applyTheme();
         list.setVisibility(paged ? View.GONE : View.VISIBLE);
         pageView.setVisibility(paged ? View.VISIBLE : View.GONE);
@@ -398,8 +406,112 @@ public class TextActivity extends Activity {
         Immersive.set(this, on);
     }
 
+    private void openEditor(String draft, int start, int end, int offset) {
+        editOffset = offset;
+        editorPanel = new LinearLayout(this);
+        editorPanel.setOrientation(LinearLayout.VERTICAL);
+        editorPanel.setBackgroundColor(THEMES[theme][0]);
+        editorPanel.setClickable(true);
+        LinearLayout actions = new LinearLayout(this);
+        actions.setGravity(Gravity.CENTER_VERTICAL);
+        actions.setBackgroundColor(Color.BLACK);
+        actions.addView(Ui.iconButton(this, R.drawable.ic_back, Color.WHITE, "편집 닫기", v -> closeEditor()));
+        TextView heading = Ui.text(this, name, 16, Color.WHITE, true);
+        heading.setSingleLine(true);
+        heading.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
+        actions.addView(heading, Ui.weight(1));
+        saveButton = Ui.barButton(this, "저장", "텍스트 파일 저장", v -> saveEditor());
+        actions.addView(saveButton);
+        editorPanel.addView(actions);
+        editorStatus = Ui.text(this, "", 13, THEMES[theme][1], false);
+        editorStatus.setPadding(Ui.dp(16), Ui.dp(6), Ui.dp(16), Ui.dp(6));
+        editorPanel.addView(editorStatus);
+        editor = new EditText(this);
+        editor.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        editor.setGravity(Gravity.TOP | Gravity.START);
+        editor.setTextColor(THEMES[theme][1]);
+        editor.setTextSize(size);
+        editor.setBackgroundColor(Color.TRANSPARENT);
+        editor.setPadding(Ui.dp(16), Ui.dp(10), Ui.dp(16), Ui.dp(10));
+        editor.setFilters(new InputFilter[]{new InputFilter.LengthFilter(TextDocument.EDIT_LIMIT)});
+        editor.setText(draft);
+        editor.setSelection(Math.max(0, Math.min(editor.length(), start)), Math.max(0, Math.min(editor.length(), end)));
+        editorPanel.addView(editor, new LinearLayout.LayoutParams(-1, 0, 1));
+        screen.addView(editorPanel, new FrameLayout.LayoutParams(-1, -1));
+        reader.setVisibility(View.GONE);
+        updateEditorStatus(staleDraft ? "원본이 변경됐어요. 편집 내용을 복사한 뒤 파일을 다시 열어 주세요." : "");
+    }
+
+    private void updateEditorStatus(String message) {
+        editorStatus.setText(message);
+        editorStatus.setVisibility(message.isEmpty() ? View.GONE : View.VISIBLE);
+        saveButton.setEnabled(!saving && !staleDraft);
+        editor.setEnabled(!saving);
+    }
+
+    private void saveEditor() {
+        if (saving || staleDraft) return;
+        String draft = normalize(editor.getText().toString());
+        if (draft.equals(full)) {
+            Ui.toast(this, "변경된 내용이 없어요");
+            return;
+        }
+        saving = true;
+        updateEditorStatus("저장 중…");
+        TextDocument original = document;
+        App.queue(() -> {
+            try {
+                TextDocument saved = original.save(App.connected(this, server), path, draft);
+                App.ui(() -> {
+                    if (closed) return;
+                    document = saved;
+                    full = draft;
+                    starts = splitOffsets(draft);
+                    matchStart = -1;
+                    ((BaseAdapter) list.getAdapter()).notifyDataSetChanged();
+                    saving = false;
+                    updateEditorStatus("저장했어요");
+                });
+            } catch (IOException | IllegalStateException | SecurityException e) {
+                App.ui(() -> {
+                    if (closed) return;
+                    saving = false;
+                    updateEditorStatus("저장하지 못했어요 · " + e.getMessage());
+                });
+            }
+        });
+    }
+
+    private void closeEditor() {
+        if (saving) return;
+        if (normalize(editor.getText().toString()).equals(full)) leaveEditor();
+        else Ui.confirm(this, "편집 닫기", "저장하지 않은 변경 내용을 버릴까요?", "버리기", true, this::leaveEditor);
+    }
+
+    private void leaveEditor() {
+        Ui.hideKeyboard(editor);
+        screen.removeView(editorPanel);
+        editor = null;
+        editorPanel = null;
+        staleDraft = false;
+        reader.setVisibility(View.VISIBLE);
+        showMode(editOffset);
+        updateTitle();
+    }
+
+    @Override protected void onSaveInstanceState(Bundle state) {
+        super.onSaveInstanceState(state);
+        if (editor == null) return;
+        state.putString("editDraft", editor.getText().toString());
+        if (document != null && !staleDraft) state.putByteArray("editFingerprint", document.fingerprint());
+        state.putInt("editSelectionStart", editor.getSelectionStart());
+        state.putInt("editSelectionEnd", editor.getSelectionEnd());
+    }
+
     @Override public void onBackPressed() {
-        if (fullscreen) setFullscreen(false);
+        if (editor != null) closeEditor();
+        else if (fullscreen) setFullscreen(false);
         else super.onBackPressed();
     }
 
@@ -665,6 +777,7 @@ public class TextActivity extends Activity {
     }
 
     @Override public boolean dispatchKeyEvent(KeyEvent event) {
+        if (editor != null) return super.dispatchKeyEvent(event);
         int direction = ReaderKeys.direction(this, event);
         if (direction != 0 && full != null) {
             turn(direction);
@@ -675,7 +788,7 @@ public class TextActivity extends Activity {
 
     @Override protected void onPause() {
         if (full != null && server != null) {
-            int offset = currentOffset();
+            int offset = editor == null ? currentOffset() : editOffset;
             int chunk = java.util.Arrays.binarySearch(starts, offset);
             if (chunk < 0) chunk = Math.max(0, -chunk - 2);
             prefs.edit().putInt(key(), chunk).putInt(offKey(), offset).apply();

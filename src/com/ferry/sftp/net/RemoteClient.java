@@ -98,7 +98,15 @@ public abstract class RemoteClient implements Closeable {
 
     public static void uploadEntry(InputStream input, RemoteClient dst, String target,
                                    RemoteEntry replace, Progress progress) throws IOException {
-        publish(dst, target, null, replace, progress, staged -> dst.upload(input, staged, progress), () -> {});
+        uploadEntry(input, dst, target, replace, progress, path -> {});
+    }
+
+    public static void uploadEntry(InputStream input, RemoteClient dst, String target,
+                                   RemoteEntry replace, Progress progress, Stage verifyOriginal) throws IOException {
+        publish(dst, target, null, replace, progress, staged -> {
+            dst.upload(input, staged, progress);
+            verifyOriginal.write(target);
+        }, () -> {});
     }
 
     public static void publishDirectory(RemoteClient dst, String target, Progress progress, Stage stage)
