@@ -1,0 +1,691 @@
+package com.ferry.sftp;
+
+import android.app.Activity;
+import android.content.SharedPreferences;
+import android.graphics.Color;
+import android.os.Bundle;
+import android.text.Layout;
+import android.text.SpannableString;
+import android.text.Spanned;
+import android.text.style.BackgroundColorSpan;
+import android.text.style.ForegroundColorSpan;
+import android.view.Gravity;
+import android.view.KeyEvent;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.AbsListView;
+import android.widget.BaseAdapter;
+import android.widget.LinearLayout;
+import android.widget.ListView;
+import android.widget.TextView;
+
+import com.ferry.sftp.net.Server;
+
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.Charset;
+import java.nio.charset.CodingErrorAction;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/** Shows a plain-text file as a list of paragraph chunks so big files stay responsive. */
+public class TextActivity extends Activity {
+    private static final long LIMIT = 30L << 20;
+    private static final int CHUNK = 2500;
+    private static final int MAX_PAGE_HISTORY = 2048;
+    private static final int[][] THEMES = Ui.READER_THEMES;
+    private Server server;
+    private String path, name;
+    private SharedPreferences prefs;
+    private TextView title, status;
+    private ListView list;
+    private float size;
+    private int theme;
+    private volatile boolean closed;
+    private int restore = -1, navigation;
+    private PlaybackHistory reading;
+    private boolean paged, fullscreen, leftNext;
+    private TextView directionButton;
+    private LoadBar loadBar;
+    private int[] starts = new int[0];
+    private ReaderFormat fmt;
+    private TextView pageView, probe;
+    private String full;
+    private int pageStart, pageEnd, pagePadding;
+    private final ArrayDeque<Integer> previousPages = new ArrayDeque<>();
+    private final ArrayDeque<Integer> nextPages = new ArrayDeque<>();
+    private float pageTextSize;
+    private boolean compactPage;
+    private LinearLayout topBar;
+    private android.view.GestureDetector taps;
+    private int matchStart = -1, matchEnd;
+    private String lastSearch = "";
+
+    @Override protected void onCreate(Bundle state) {
+        super.onCreate(state);
+        Ui.init(this);
+        prefs = getSharedPreferences("ferry_reader", MODE_PRIVATE);
+        server = Store.get(this).server(getIntent().getStringExtra("id"));
+        path = getIntent().getStringExtra("path");
+        name = getIntent().getStringExtra("name") == null ? "텍스트" : getIntent().getStringExtra("name");
+        long fileSize = getIntent().getLongExtra("size", 0);
+        if (server == null || path == null) {
+            Ui.toast(this, "파일을 찾을 수 없어요");
+            finish();
+            return;
+        }
+        reading = new PlaybackHistory(this, PlaybackHistory.READ);
+        fmt = ReaderFormat.forText(this);
+        size = fmt.get(ReaderFormat.SIZE);
+        theme = Math.max(0, Math.min(THEMES.length - 1, prefs.getInt("text_theme", 0)));
+        paged = prefs.getBoolean("text_paged", false);
+        leftNext = prefs.getBoolean("text_left_next", false);
+        build();
+        if (fileSize > LIMIT) {
+            status.setText("파일이 너무 커서 열 수 없어요 (30MB 이하만 지원)");
+            return;
+        }
+        loadBar.begin(fileSize);
+        App.io(() -> {
+            File temp = null;
+            try {
+                temp = Fetch.toCache(this, server, path, LIMIT, ".txt", () -> closed, loadBar::update);
+                byte[] data = readAll(temp);
+                String text = normalize(decode(data));
+                int[] offsets = splitOffsets(text);
+                App.ui(() -> {
+                    if (closed) return;
+                    starts = offsets;
+                    full = text;
+                    loadBar.end();
+                    status.setVisibility(View.GONE);
+                    ((BaseAdapter) list.getAdapter()).notifyDataSetChanged();
+                    int old = Math.max(0, Math.min(prefs.getInt(key(), 0), starts.length - 1));
+                    int offset = prefs.getInt(offKey(), starts[old]);
+                    reading.startReading(server.id, path, percent(offset), "text");
+                    showMode(offset);
+                    updateTitle();
+                });
+            } catch (IOException | RuntimeException | OutOfMemoryError e) {
+                App.ui(() -> {
+                    if (!closed) {
+                        loadBar.end();
+                        status.setText("파일을 열 수 없어요\n" + e.getMessage());
+                    }
+                });
+            } finally {
+                if (temp != null) CacheFiles.remove(temp);
+            }
+        });
+    }
+
+    private String key() {
+        return "pos:" + server.id + ":" + path;
+    }
+
+    private String offKey() {
+        return "off:" + server.id + ":" + path;
+    }
+
+    // Character offset of the first line that is fully visible at the top of the screen.
+    private int topOffset() {
+        int first = list.getFirstVisiblePosition();
+        if (first < 0 || first >= starts.length) return 0;
+        View v = list.getChildAt(0);
+        int local = 0;
+        if (v instanceof TextView && ((TextView) v).getLayout() != null) {
+            TextView t = (TextView) v;
+            android.text.Layout l = t.getLayout();
+            int y = Math.max(0, -v.getTop() - t.getPaddingTop());
+            int line = l.getLineForVertical(y);
+            if (l.getLineTop(line) < y) {
+                if (line + 1 < l.getLineCount()) line++;
+                else if (list.getChildCount() > 1 && first + 1 < starts.length) return starts[first + 1];
+            }
+            local = l.getLineStart(line);
+        }
+        return starts[first] + local;
+    }
+
+    private void restoreTo(int offset, int token, int tries) {
+        if (closed || paged || token != navigation || starts.length == 0) return;
+        int c = java.util.Arrays.binarySearch(starts, offset);
+        if (c < 0) c = Math.max(0, -c - 2);
+        final int chunk = c, local = offset - starts[c];
+        list.setSelectionFromTop(chunk, 0);
+        list.post(() -> {
+            if (closed || paged || token != navigation) return;
+            View v = list.getChildAt(chunk - list.getFirstVisiblePosition());
+            android.text.Layout l = v instanceof TextView ? ((TextView) v).getLayout() : null;
+            if (local > 0 && l != null) {
+                int line = l.getLineForOffset(Math.min(local, l.getText().length()));
+                list.setSelectionFromTop(chunk, -(l.getLineTop(line) + v.getPaddingTop()));
+            } else if (v == null && tries > 0) {
+                list.postDelayed(() -> restoreTo(offset, token, tries - 1), 40);
+                return;
+            }
+            list.post(() -> {
+                if (token != navigation || closed) return;
+                restore = -1;
+                updateTitle();
+            });
+        });
+    }
+
+    private static byte[] readAll(File f) throws IOException {
+        try (InputStream in = new FileInputStream(f)) {
+            byte[] out = new byte[(int) f.length()];
+            int off = 0, n;
+            while (off < out.length && (n = in.read(out, off, out.length - off)) > 0) off += n;
+            return out;
+        }
+    }
+
+    static String decode(byte[] b) {
+        if (b.length >= 3 && (b[0] & 0xFF) == 0xEF && (b[1] & 0xFF) == 0xBB && (b[2] & 0xFF) == 0xBF) {
+            return new String(b, 3, b.length - 3, StandardCharsets.UTF_8);
+        }
+        if (b.length >= 2 && (b[0] & 0xFF) == 0xFF && (b[1] & 0xFF) == 0xFE) {
+            return new String(b, 2, b.length - 2, StandardCharsets.UTF_16LE);
+        }
+        if (b.length >= 2 && (b[0] & 0xFF) == 0xFE && (b[1] & 0xFF) == 0xFF) {
+            return new String(b, 2, b.length - 2, StandardCharsets.UTF_16BE);
+        }
+        String[] tries = {"UTF-8", "x-windows-949", "EUC-KR"};
+        for (String cs : tries) {
+            try {
+                return Charset.forName(cs).newDecoder().onMalformedInput(CodingErrorAction.REPORT)
+                        .onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(b)).toString();
+            } catch (CharacterCodingException | RuntimeException ignored) {
+                // try the next charset
+            }
+        }
+        return new String(b, StandardCharsets.ISO_8859_1);
+    }
+
+    static List<String> split(String text) {
+        String s = normalize(text);
+        int[] offsets = splitOffsets(s);
+        List<String> result = new ArrayList<>(offsets.length);
+        for (int i = 0; i < offsets.length; i++) {
+            result.add(s.substring(offsets[i], i + 1 < offsets.length ? offsets[i + 1] : s.length()));
+        }
+        return result;
+    }
+
+    private static String normalize(String text) {
+        return text.replace("\r\n", "\n").replace('\r', '\n');
+    }
+
+    private static int[] splitOffsets(String s) {
+        List<Integer> out = new ArrayList<>();
+        int i = 0;
+        while (i < s.length()) {
+            out.add(i);
+            int end = Math.min(s.length(), i + CHUNK);
+            if (end < s.length()) {
+                int nl = s.lastIndexOf('\n', end);
+                if (nl > i + CHUNK / 2) end = nl + 1;
+                else {
+                    int sp = s.lastIndexOf(' ', end);
+                    if (sp > i + CHUNK / 2) end = sp + 1;
+                }
+                if (end < s.length() && Character.isHighSurrogate(s.charAt(end - 1))
+                        && Character.isLowSurrogate(s.charAt(end))) end--;
+            }
+            i = end;
+        }
+        int[] offsets = new int[Math.max(1, out.size())];
+        for (int j = 0; j < out.size(); j++) offsets[j] = out.get(j);
+        return offsets;
+    }
+
+    private String chunk(int i) {
+        return full.substring(starts[i], i + 1 < starts.length ? starts[i + 1] : full.length());
+    }
+
+    private void build() {
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout bar = new LinearLayout(this);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setBackgroundColor(Color.BLACK);
+        bar.addView(Ui.iconButton(this, R.drawable.ic_back, Color.WHITE, "뒤로", v -> finish()));
+        title = Ui.text(this, name, 15, Color.WHITE, true);
+        title.setMaxLines(2);
+        title.setAccessibilityHeading(true);
+        bar.addView(title, Ui.weight(1));
+        TextView pageButton = Ui.barButton(this, paged ? "연속" : "한 장", "보기 방식 전환", null);
+        directionButton = Ui.barButton(this, "", "화면을 누르면 넘어가는 방향 전환", v -> {
+            leftNext = !leftNext;
+            prefs.edit().putBoolean("text_left_next", leftNext).apply();
+            updateDirection();
+        });
+        pageButton.setOnClickListener(v -> {
+            if (full == null) return;
+            int offset = currentOffset();
+            paged = !paged;
+            prefs.edit().putBoolean("text_paged", paged).apply();
+            pageButton.setText(paged ? "연속" : "한 장");
+            updateDirection();
+            showMode(offset);
+        });
+        updateDirection();
+        bar.addView(directionButton);
+        bar.addView(pageButton);
+        bar.addView(Ui.barButton(this, "◐", "배경 바꾸기", v -> {
+            theme = (theme + 1) % THEMES.length;
+            prefs.edit().putInt("text_theme", theme).apply();
+            applyTheme();
+        }));
+        bar.addView(Ui.barButton(this, "서식", "글자 크기, 간격, 여백 설정", v -> fmt.show(this, this::applyFormat)));
+        bar.addView(Ui.barButton(this, "⋮", "읽기 도구", v -> ReaderTools.show(this, full != null,
+                this::turn, this::bookmarks, this::search, this::goToProgress, () -> setFullscreen(true))));
+        topBar = AdaptiveLayout.readerBar(bar);
+        root.addView(topBar);
+        list = new ListView(this);
+        list.setDivider(null);
+        list.setVerticalScrollBarEnabled(true);
+        list.setAdapter(new BaseAdapter() {
+            @Override public int getCount() { return starts.length; }
+
+            @Override public Object getItem(int i) { return chunk(i); }
+
+            @Override public long getItemId(int i) { return i; }
+
+            @Override public View getView(int i, View v, ViewGroup parent) {
+                TextView t = v instanceof TextView ? (TextView) v : new TextView(TextActivity.this);
+                t.setLayoutParams(new AbsListView.LayoutParams(-1, -2));
+                t.setPadding(Ui.dp(fmt.get(ReaderFormat.SIDE)), i == 0 ? Ui.dp(fmt.get(ReaderFormat.TOP)) : 0, Ui.dp(fmt.get(ReaderFormat.SIDE)),
+                        i == starts.length - 1 ? Ui.dp(fmt.get(ReaderFormat.TOP)) : 0);
+                configure(t);
+                t.setTextColor(THEMES[theme][1]);
+                t.setText(styled(chunk(i), starts[i], gap(t)));
+                return t;
+            }
+        });
+        list.setOnScrollListener(new AbsListView.OnScrollListener() {
+            @Override public void onScrollStateChanged(AbsListView view, int s) {
+                if (s == SCROLL_STATE_TOUCH_SCROLL && restore >= 0) {
+                    navigation++;
+                    restore = -1;
+                }
+            }
+
+            @Override public void onScroll(AbsListView view, int first, int visible, int total) {
+                updateTitle();
+            }
+        });
+        taps = new android.view.GestureDetector(this, new android.view.GestureDetector.SimpleOnGestureListener() {
+            @Override public boolean onSingleTapUp(android.view.MotionEvent e) {
+                onTap(e.getX());
+                return true;
+            }
+
+            @Override public boolean onFling(android.view.MotionEvent a, android.view.MotionEvent b, float vx, float vy) {
+                if (!paged || Math.abs(vx) < 800 || Math.abs(vx) < Math.abs(vy) * 1.5f) return false;
+                turn((vx < 0) != leftNext ? 1 : -1);
+                return true;
+            }
+        });
+        android.widget.FrameLayout body = new android.widget.FrameLayout(this);
+        pageView = new TextView(this);
+        pageView.setVisibility(View.GONE);
+        body.addView(list, new android.widget.FrameLayout.LayoutParams(-1, -1));
+        body.addView(pageView, new android.widget.FrameLayout.LayoutParams(-1, -1));
+        ReaderBrightness brightness = new ReaderBrightness(this, body);
+        list.setOnTouchListener(brightness.wrap((v, e) -> {
+            taps.onTouchEvent(e);
+            return false;
+        }));
+        pageView.setOnTouchListener(brightness.wrap((v, e) -> {
+            taps.onTouchEvent(e);
+            return true;
+        }));
+        pageView.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+            if (paged && full != null && (r - l != or - ol || b - t != ob - ot)) {
+                int token = navigation;
+                pageView.post(() -> {
+                    if (!closed && paged && token == navigation) {
+                        clearPageHistory();
+                        showPage(currentOffset());
+                    }
+                });
+            }
+        });
+        probe = new TextView(this);
+        status = Ui.text(this, "", 14, Color.GRAY, false);
+        status.setGravity(Gravity.CENTER);
+        status.setPadding(Ui.dp(16), Ui.dp(10), Ui.dp(16), Ui.dp(10));
+        body.addView(status, new android.widget.FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
+        loadBar = new LoadBar(this, THEMES[theme][1]);
+        body.addView(loadBar, new android.widget.FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
+        root.addView(body, new LinearLayout.LayoutParams(-1, 0, 1));
+        setContentView(root);
+        applyTheme();
+        list.setVisibility(paged ? View.GONE : View.VISIBLE);
+        pageView.setVisibility(paged ? View.VISIBLE : View.GONE);
+    }
+
+    // Same settings for every view that shows text so the paginator measures what is drawn.
+    private void configure(TextView t) {
+        t.setTextSize(size);
+        t.setLineSpacing(0, fmt.get(ReaderFormat.LINE) / 100f);
+        t.setBreakStrategy(Layout.BREAK_STRATEGY_SIMPLE);
+        t.setHyphenationFrequency(Layout.HYPHENATION_FREQUENCY_NONE);
+    }
+
+    private int gap(TextView t) {
+        return Math.round(t.getTextSize() * fmt.get(ReaderFormat.PARA) / 100f);
+    }
+
+    private void updateDirection() {
+        directionButton.setText(leftNext ? "좌=다음" : "우=다음");
+        directionButton.setVisibility(paged ? View.VISIBLE : View.GONE);
+    }
+
+    private void setFullscreen(boolean on) {
+        fullscreen = on;
+        topBar.setVisibility(on ? View.GONE : View.VISIBLE);
+        Immersive.set(this, on);
+    }
+
+    @Override public void onBackPressed() {
+        if (fullscreen) setFullscreen(false);
+        else super.onBackPressed();
+    }
+
+    private void onTap(float x) {
+        float width = (paged ? pageView : list).getWidth();
+        if (width <= 0 || full == null) return;
+        if (x >= width / 3f && x <= width * 2f / 3f) setFullscreen(!fullscreen);
+        else if (paged) turn((x < width / 2f) == leftNext ? 1 : -1);
+    }
+
+    // ------------------------------------------------------------ one page at a time
+
+    private void showMode(int offset) {
+        list.setVisibility(paged ? View.GONE : View.VISIBLE);
+        pageView.setVisibility(paged ? View.VISIBLE : View.GONE);
+        jump(offset);
+    }
+
+    private void jump(int offset) {
+        if (full == null) return;
+        clearPageHistory();
+        restore = Math.max(0, Math.min(offset, full.length()));
+        int token = ++navigation;
+        if (paged) {
+            pageView.post(() -> {
+                if (!closed && paged && token == navigation && restore >= 0) showPage(restore);
+            });
+        } else {
+            restoreTo(restore, token, 8);
+        }
+    }
+
+    private int availableHeight() {
+        return Math.max(1, pageView.getHeight() - 2 * pagePadding);
+    }
+
+    private android.text.Layout measure(String text) {
+        int side = pageSide();
+        probe.setPadding(side, 0, side, 0);
+        configure(probe);
+        probe.setTextSize(pageTextSize);
+        if (compactPage) probe.setLineSpacing(0, 1);
+        probe.setText(ReaderFormat.style(text, compactPage ? 0 : gap(probe)));
+        probe.measure(View.MeasureSpec.makeMeasureSpec(pageView.getWidth(), View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+        return probe.getLayout();
+    }
+
+    private int pageSide() {
+        return Math.min(Ui.dp(fmt.get(ReaderFormat.SIDE)), Math.max(0, (pageView.getWidth() - 1) / 2));
+    }
+
+    private void fitPage(int start) {
+        pageTextSize = size;
+        compactPage = false;
+        int height = pageView.getHeight();
+        pagePadding = Math.min(Ui.dp(fmt.get(ReaderFormat.TOP)), Math.max(0, (height - 1) / 2));
+        String sample = full.substring(start, Math.min(full.length(), start + 256));
+        int firstLine = measure(sample).getLineBottom(0);
+        if (firstLine <= height) {
+            pagePadding = Math.min(pagePadding, (height - firstLine) / 2);
+            return;
+        }
+        pagePadding = 0;
+        compactPage = true;
+        while (pageTextSize > 1f && measure(sample).getLineBottom(0) > height) {
+            pageTextSize = Math.max(1f, pageTextSize * 0.8f);
+        }
+    }
+
+    // End of the page that begins at start: only whole lines that fit are included.
+    private int pageEnd(int start, int height) {
+        int len = full.length();
+        int window = 4000;
+        while (true) {
+            int end = Math.min(len, start + window);
+            Layout l = measure(full.substring(start, end));
+            int lines = l.getLineCount(), fit = 0;
+            while (fit < lines && l.getLineBottom(fit) <= height) fit++;
+            if (fit < lines || end == len) return start + l.getLineEnd(Math.max(1, fit) - 1);
+            window *= 2;
+        }
+    }
+
+    // Start of the page that ends exactly at end.
+    private int pageStartBefore(int end, int height) {
+        int back = 6000;
+        while (true) {
+            int from = Math.max(0, end - back);
+            if (from > 0) from = full.lastIndexOf('\n', from - 1) + 1;
+            Layout l = measure(full.substring(from, end));
+            int last = l.getLineCount() - 1, i = last;
+            if (last > 0 && l.getLineStart(last) == end - from) i = --last;
+            while (i > 0 && l.getLineBottom(last) - l.getLineTop(i - 1) <= height) i--;
+            if (i > 0 || from == 0) return from + l.getLineStart(i);
+            back *= 2;
+        }
+    }
+
+    private void showPage(int start) {
+        showPage(start, -1);
+    }
+
+    private void showPage(int start, int endBoundary) {
+        if (full == null || pageView.getHeight() <= 0 || pageView.getWidth() <= 0) return;
+        int len = full.length();
+        start = Math.max(0, Math.min(start, len));
+        fitPage(start == len ? Math.max(0, len - 2) : start);
+        if (start == len && len > 0) start = pageStartBefore(len, availableHeight());
+        if (start > 0 && start < len && Character.isLowSurrogate(full.charAt(start))
+                && Character.isHighSurrogate(full.charAt(start - 1))) start--;
+        int end = pageEnd(start, availableHeight());
+        if (endBoundary > start) end = Math.min(end, endBoundary);
+        if (end <= start && start < len) end = start + Character.charCount(full.codePointAt(start));
+        pageStart = start;
+        pageEnd = end;
+        restore = -1;
+        int side = pageSide();
+        pageView.setPadding(side, pagePadding, side, pagePadding);
+        pageView.setGravity(Gravity.TOP);
+        configure(pageView);
+        pageView.setTextSize(pageTextSize);
+        if (compactPage) pageView.setLineSpacing(0, 1);
+        pageView.setTextColor(THEMES[theme][1]);
+        int displayEnd = end > start && full.charAt(end - 1) == '\n' ? end - 1 : end;
+        pageView.setText(styled(full.substring(start, displayEnd), start, compactPage ? 0 : gap(pageView)));
+        updateTitle();
+    }
+
+    private void turn(int dir) {
+        if (full == null) return;
+        if (!paged) {
+            if (restore >= 0) return;
+            if (list.canScrollVertically(dir)) list.smoothScrollBy(dir * Math.max(1, list.getHeight() - Ui.dp(24)), 180);
+            else Ui.toast(this, dir < 0 ? "첫 페이지예요" : "마지막 페이지예요");
+            return;
+        }
+        if (restore >= 0) return;
+        if (dir > 0) {
+            if (pageEnd < full.length()) {
+                if (!nextPages.isEmpty() && nextPages.peek() != pageEnd) nextPages.clear();
+                if (!nextPages.isEmpty()) nextPages.pop();
+                rememberPage(previousPages, pageStart);
+                showPage(pageEnd, nextPages.isEmpty() ? -1 : nextPages.peek());
+            } else Ui.toast(this, "마지막 페이지예요");
+        } else if (pageStart > 0) {
+            int current = pageStart;
+            int previous = previousPages.isEmpty() ? pageStartBefore(current, availableHeight()) : previousPages.pop();
+            rememberPage(nextPages, current);
+            showPage(previous, current);
+        } else {
+            Ui.toast(this, "첫 페이지예요");
+        }
+    }
+
+    private static void rememberPage(ArrayDeque<Integer> pages, int start) {
+        if (pages.size() == MAX_PAGE_HISTORY) pages.removeLast();
+        pages.push(start);
+    }
+
+    private void clearPageHistory() {
+        // Backward layout can wrap differently from the original forward layout.
+        previousPages.clear();
+        nextPages.clear();
+    }
+
+    private int currentOffset() {
+        if (restore >= 0) return restore;
+        return paged && full != null ? pageStart : topOffset();
+    }
+
+    private void applyFormat() {
+        size = fmt.get(ReaderFormat.SIZE);
+        prefs.edit().putFloat("text_size", size).apply();
+        if (full == null) return;
+        int offset = currentOffset();
+        if (paged) {
+            clearPageHistory();
+            showPage(offset);
+        } else {
+            ((BaseAdapter) list.getAdapter()).notifyDataSetChanged();
+            jump(offset);
+        }
+    }
+
+    private void applyTheme() {
+        list.setBackgroundColor(THEMES[theme][0]);
+        pageView.setBackgroundColor(THEMES[theme][0]);
+        pageView.setTextColor(THEMES[theme][1]);
+        status.setTextColor(THEMES[theme][1]);
+        if (loadBar != null) loadBar.tint(THEMES[theme][1]);
+        ((BaseAdapter) list.getAdapter()).notifyDataSetChanged();
+    }
+
+    private void updateTitle() {
+        if (full == null) return;
+        title.setText(name + "  ·  " + visiblePercent() + "%");
+    }
+
+    private int visiblePercent() {
+        boolean atEnd = paged ? pageEnd == full.length()
+                : list.getChildCount() > 0 && !list.canScrollVertically(1);
+        return restore < 0 && atEnd ? 100 : percent(currentOffset());
+    }
+
+    private int percent(int offset) {
+        return full == null || full.isEmpty() ? 0 : Math.max(0, Math.min(100, Math.round(100f * offset / full.length())));
+    }
+
+    private void goToProgress() {
+        ReaderTools.number(this, "읽기 진행률 (%)", visiblePercent(), 0, 100,
+                n -> jump((int) Math.round((double) full.length() * n / 100)));
+    }
+
+    private void bookmarks() {
+        int offset = currentOffset();
+        String label = percent(offset) + "%";
+        if (!full.isEmpty()) label += " · " + ReaderTools.excerpt(full, offset, offset);
+        ReaderTools.bookmarks(this, prefs, ReaderTools.bookmarkKey("text", server.id, path), Integer.toString(offset),
+                label, mark -> {
+                    try {
+                        jump(Integer.parseInt(mark));
+                    } catch (NumberFormatException ignored) {
+                        Ui.toast(this, "책갈피를 열 수 없어요");
+                    }
+                });
+    }
+
+    private void search() {
+        Ui.prompt(this, "본문 검색", lastSearch, "검색", query -> {
+            lastSearch = query;
+            App.io(() -> {
+                Matcher matches = Pattern.compile(query, Pattern.LITERAL | Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE)
+                        .matcher(full);
+                List<String> labels = new ArrayList<>();
+                List<int[]> offsets = new ArrayList<>();
+                while (!closed && offsets.size() < ReaderTools.MAX_RESULTS && matches.find()) {
+                    offsets.add(new int[]{matches.start(), matches.end()});
+                    labels.add(percent(matches.start()) + "% · " + ReaderTools.excerpt(full, matches.start(), matches.end()));
+                }
+                boolean more = offsets.size() == ReaderTools.MAX_RESULTS && matches.find();
+                App.ui(() -> {
+                    if (closed || isFinishing() || !query.equals(lastSearch)) return;
+                    ReaderTools.results(this, query, labels, more, i -> {
+                        matchStart = offsets.get(i)[0];
+                        matchEnd = offsets.get(i)[1];
+                        ((BaseAdapter) list.getAdapter()).notifyDataSetChanged();
+                        jump(matchStart);
+                    }, this::search);
+                });
+            });
+        });
+    }
+
+    private CharSequence styled(String text, int offset, int gap) {
+        CharSequence base = ReaderFormat.style(text, gap);
+        int start = Math.max(0, matchStart - offset), end = Math.min(text.length(), matchEnd - offset);
+        if (matchStart < 0 || end <= start) return base;
+        SpannableString result = new SpannableString(base);
+        result.setSpan(new BackgroundColorSpan(0xFFFFDA64), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        result.setSpan(new ForegroundColorSpan(Color.BLACK), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        return result;
+    }
+
+    @Override public boolean dispatchKeyEvent(KeyEvent event) {
+        int direction = ReaderKeys.direction(this, event);
+        if (direction != 0 && full != null) {
+            turn(direction);
+            return true;
+        }
+        return (full != null && ReaderKeys.volumeIsPageKey(this, event)) || super.dispatchKeyEvent(event);
+    }
+
+    @Override protected void onPause() {
+        if (full != null && server != null) {
+            int offset = currentOffset();
+            int chunk = java.util.Arrays.binarySearch(starts, offset);
+            if (chunk < 0) chunk = Math.max(0, -chunk - 2);
+            prefs.edit().putInt(key(), chunk).putInt(offKey(), offset).apply();
+            reading.checkpoint(server.id, path, visiblePercent());
+        }
+        super.onPause();
+    }
+
+    @Override protected void onDestroy() {
+        closed = true;
+        super.onDestroy();
+    }
+}

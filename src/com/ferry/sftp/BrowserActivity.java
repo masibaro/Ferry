@@ -1,0 +1,2208 @@
+package com.ferry.sftp;
+
+import android.app.Activity;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.ContentValues;
+import android.content.Context;
+import android.content.Intent;
+import android.content.res.Configuration;
+import android.database.Cursor;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.provider.MediaStore;
+import android.provider.OpenableColumns;
+import android.text.Editable;
+import android.text.InputType;
+import android.text.TextUtils;
+import android.text.TextWatcher;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.BaseAdapter;
+import android.widget.AbsListView;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.GridView;
+import android.widget.HorizontalScrollView;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.ListView;
+import android.widget.ProgressBar;
+import android.widget.TextView;
+
+import com.ferry.sftp.Transfers.Body;
+import com.ferry.sftp.Transfers.Task;
+import com.ferry.sftp.net.Paths;
+import com.ferry.sftp.net.RemoteClient;
+import com.ferry.sftp.net.RemoteEntry;
+import com.ferry.sftp.net.Server;
+import com.ferry.sftp.net.SftpClient;
+
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Deque;
+import java.util.LinkedHashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+
+public class BrowserActivity extends Activity {
+    private static final int REQ_UPLOAD = 51;
+
+    private Server server;
+    private Store store;
+    private RemoteClient client;
+
+    private String cwd;
+    private final Deque<String> history = new ArrayDeque<>();
+    private List<RemoteEntry> entries = new ArrayList<>();
+    private final List<RemoteEntry> shown = new ArrayList<>();
+    private final Set<String> selected = new HashSet<>();
+    private boolean selecting;
+    private String query = "";
+    private final List<RemoteEntry> deepResults = new ArrayList<>();
+    private volatile int deepGen;
+    private int deepFolders;
+    private RemoteClient deepClient;
+    private boolean deepRunning, deepDone;
+    private long deepPaint;
+    private LinearLayout searchOptions;
+    private TextView deepToggle, deepStatus, deepStop;
+    private final Runnable deepStart = this::startDeepSearch;
+    private int gen;
+    private boolean notifAsked;
+    private final List<Uri> pendingUploads = new ArrayList<>();
+    private boolean checkingUpload;
+    private Bundle restoredFolder;
+    private int nightMode;
+
+    private TextView titleView, subtitleView, countView, stateText, stateButton, stateButton2;
+    private LinearLayout normalBar, selBar, crumbs, favChips, stateBox, pendingBar, taskBar;
+    private LinearLayout navigationPane;
+    private View navigationDivider, drawerButton, addButton;
+    private FrameLayout starButton;
+    private HorizontalScrollView crumbScroll, favScroll;
+    private EditText searchField;
+    private AbsListView listView;
+    private ProgressBar loading;
+    private Adapter adapter;
+    private TextView pendingText, taskTitle, taskSub;
+    private ProgressBar taskProgress;
+    private Task displayedTask;
+
+    @Override
+    protected void onCreate(Bundle b) {
+        super.onCreate(b);
+        Ui.window(this);
+        nightMode = getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
+        store = Store.get(this);
+        server = store.server(getIntent().getStringExtra("id"));
+        if (server == null) {
+            finish();
+            return;
+        }
+        ClipData cd = getIntent().getClipData();
+        if (b != null) {
+            ArrayList<Uri> saved = b.getParcelableArrayList("pendingUploads");
+            if (saved != null) pendingUploads.addAll(saved);
+            restoredFolder = b;
+            ArrayList<String> back = b.getStringArrayList("folderHistory");
+            if (back != null) history.addAll(back);
+        } else if (getIntent().getBooleanExtra("upload", false) && cd != null) {
+            for (int i = 0; i < cd.getItemCount(); i++) {
+                Uri u = cd.getItemAt(i).getUri();
+                if (u != null) pendingUploads.add(u);
+            }
+        }
+        build();
+        String path = b == null ? getIntent().getStringExtra("path")
+                : b.getString("folder", getIntent().getStringExtra("path"));
+        if (Server.FTP.equals(server.protocol) && store.pref("ftp_warning:" + server.id, 0) != 1) {
+            Runnable warning = () -> Ui.confirm(this, "암호화되지 않는 FTP",
+                    "FTP는 비밀번호와 파일을 암호화하지 않아요. 가능하면 SFTP 또는 FTPS를 사용하세요.",
+                    "FTP로 연결", true, () -> {
+                        store.setPref("ftp_warning:" + server.id, 1);
+                        start(path);
+                    });
+            showError(new IOException("연결하려면 FTP 보안 안내를 확인해 주세요"));
+            stateButton.setText("FTP 보안 안내");
+            stateButton.setOnClickListener(v -> warning.run());
+            stateButton2.setVisibility(View.GONE);
+            warning.run();
+        } else {
+            start(path);
+        }
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration c) {
+        super.onConfigurationChanged(c);
+        if ((c.uiMode & Configuration.UI_MODE_NIGHT_MASK) != nightMode) {
+            recreate();
+            return;
+        }
+        Ui.window(this);
+        stopDrag();
+        adaptBrowser(c.screenWidthDp);
+    }
+
+    // ------------------------------------------------------------------ UI
+
+    private void build() {
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+
+        FrameLayout barHost = new FrameLayout(this);
+        normalBar = new LinearLayout(this);
+        normalBar.setGravity(Gravity.CENTER_VERTICAL);
+        normalBar.setPadding(Ui.dp(6), Ui.dp(6), Ui.dp(6), Ui.dp(6));
+        drawerButton = Ui.iconButton(this, R.drawable.ic_menu, Ui.TEXT, "서버 및 즐겨찾기 열기", v -> showDrawer());
+        normalBar.addView(drawerButton);
+        normalBar.addView(Ui.iconButton(this, R.drawable.ic_back, Ui.TEXT, "뒤로", v -> onBackPressed()));
+        LinearLayout titles = new LinearLayout(this);
+        titles.setOrientation(LinearLayout.VERTICAL);
+        titles.setPadding(Ui.dp(4), 0, Ui.dp(4), 0);
+        subtitleView = Ui.ellipsized(Ui.text(this, server.label(), 12, Ui.SUB, false), TextUtils.TruncateAt.END);
+        titleView = Ui.ellipsized(Ui.text(this, "", 19, Ui.TEXT, true), TextUtils.TruncateAt.MIDDLE);
+        titles.addView(subtitleView);
+        titles.addView(Ui.space(this, 3));
+        titles.addView(titleView);
+        normalBar.addView(titles, Ui.weight(1));
+        normalBar.addView(Ui.iconButton(this, R.drawable.ic_search, Ui.TEXT, "파일 검색", v -> toggleSearch()));
+        starButton = Ui.iconButton(this, R.drawable.ic_star, Ui.TEXT, "즐겨찾기 추가", v -> toggleFavorite());
+        normalBar.addView(starButton);
+        addButton = Ui.iconButton(this, R.drawable.ic_add, Ui.TEXT, "파일 또는 폴더 추가", v -> addMenu());
+        normalBar.addView(addButton);
+        normalBar.addView(Ui.iconButton(this, R.drawable.ic_more, Ui.TEXT, "파일 화면 메뉴", v -> moreMenu()));
+        barHost.addView(normalBar, new FrameLayout.LayoutParams(-1, -2));
+
+        selBar = new LinearLayout(this);
+        selBar.setGravity(Gravity.CENTER_VERTICAL);
+        selBar.setPadding(Ui.dp(6), Ui.dp(6), Ui.dp(6), Ui.dp(6));
+        selBar.setBackgroundColor(Ui.SELECT);
+        selBar.addView(Ui.iconButton(this, R.drawable.ic_close, Ui.TEXT, "선택 해제", v -> clearSelection()));
+        countView = Ui.text(this, "", 18, Ui.TEXT, true);
+        countView.setPadding(Ui.dp(6), 0, 0, 0);
+        selBar.addView(countView, Ui.weight(1));
+        selBar.addView(Ui.iconButton(this, R.drawable.ic_copy, Ui.TEXT, "선택 항목 복사", v -> copySelection(false)));
+        selBar.addView(Ui.iconButton(this, R.drawable.ic_cut, Ui.TEXT, "선택 항목 잘라내기", v -> copySelection(true)));
+        selBar.addView(Ui.iconButton(this, R.drawable.ic_share, Ui.TEXT, "선택 항목 공유", v -> shareSheet(selectedEntries())));
+        selBar.addView(Ui.iconButton(this, R.drawable.ic_delete, Ui.DANGER, "선택 항목 삭제", v -> deleteEntries(selectedEntries())));
+        selBar.addView(Ui.iconButton(this, R.drawable.ic_more, Ui.TEXT, "선택 항목 메뉴", v -> selectionMore()));
+        selBar.setVisibility(View.GONE);
+        barHost.addView(selBar, new FrameLayout.LayoutParams(-1, -2));
+        root.addView(barHost);
+
+        crumbScroll = new HorizontalScrollView(this);
+        crumbScroll.setHorizontalScrollBarEnabled(false);
+        crumbs = new LinearLayout(this);
+        crumbs.setGravity(Gravity.CENTER_VERTICAL);
+        crumbs.setPadding(Ui.dp(14), 0, Ui.dp(14), 0);
+        crumbScroll.addView(crumbs);
+        root.addView(crumbScroll, Ui.lp(-1, Ui.dp(38)));
+
+        favScroll = new HorizontalScrollView(this);
+        favScroll.setHorizontalScrollBarEnabled(false);
+        favChips = new LinearLayout(this);
+        favChips.setGravity(Gravity.CENTER_VERTICAL);
+        favChips.setPadding(Ui.dp(16), 0, Ui.dp(16), Ui.dp(8));
+        favScroll.addView(favChips);
+        root.addView(favScroll, Ui.lp(-1, -2));
+
+        searchField = Ui.field(this, "이름으로 검색", InputType.TYPE_CLASS_TEXT);
+        searchField.setPadding(Ui.dp(14), Ui.dp(10), Ui.dp(14), Ui.dp(10));
+        searchField.setVisibility(View.GONE);
+        searchField.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
+            @Override public void onTextChanged(CharSequence s, int a, int b, int c) {}
+            @Override public void afterTextChanged(Editable s) {
+                query = s.toString().trim().toLowerCase(Locale.getDefault());
+                App.cancelUi(deepStart);
+                stopDeepSearch(false);
+                if (deepEnabled() && !query.isEmpty()) App.uiDelayed(deepStart, 500);
+                applyFilter();
+            }
+        });
+        searchField.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH);
+        searchField.setSingleLine(true);
+        searchField.setOnEditorActionListener((v, action, event) -> {
+            App.cancelUi(deepStart);
+            if (deepEnabled() && !query.isEmpty()) startDeepSearch();
+            Ui.hideKeyboard(searchField);
+            return true;
+        });
+        LinearLayout.LayoutParams sfp = Ui.lp(-1, -2);
+        sfp.setMargins(Ui.dp(16), 0, Ui.dp(16), Ui.dp(8));
+        root.addView(searchField, sfp);
+
+        searchOptions = new LinearLayout(this);
+        searchOptions.setGravity(Gravity.CENTER_VERTICAL);
+        searchOptions.setVisibility(View.GONE);
+        deepToggle = Ui.text(this, "", 13, Ui.TEXT, true);
+        deepToggle.setPadding(Ui.dp(12), Ui.dp(7), Ui.dp(12), Ui.dp(7));
+        deepToggle.setOnClickListener(v -> {
+            store.setPref("search_deep", deepEnabled() ? 0 : 1);
+            App.cancelUi(deepStart);
+            stopDeepSearch(false);
+            updateDeepToggle();
+            if (deepEnabled() && !query.isEmpty()) startDeepSearch();
+            applyFilter();
+        });
+        searchOptions.addView(deepToggle);
+        deepStatus = Ui.ellipsized(Ui.text(this, "", 12.5f, Ui.SUB, false), TextUtils.TruncateAt.END);
+        deepStatus.setPadding(Ui.dp(10), 0, Ui.dp(8), 0);
+        deepStatus.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        searchOptions.addView(deepStatus, Ui.weight(1));
+        deepStop = Ui.text(this, "중지", 13, Ui.DANGER, true);
+        deepStop.setPadding(Ui.dp(12), Ui.dp(7), Ui.dp(12), Ui.dp(7));
+        deepStop.setBackground(Ui.rect(Ui.SURFACE, 16, Ui.LINE));
+        deepStop.setVisibility(View.GONE);
+        deepStop.setOnClickListener(v -> stopDeepSearch(true));
+        searchOptions.addView(deepStop);
+        LinearLayout.LayoutParams sop = Ui.lp(-1, -2);
+        sop.setMargins(Ui.dp(16), 0, Ui.dp(16), Ui.dp(8));
+        root.addView(searchOptions, sop);
+        updateDeepToggle();
+
+        root.addView(Ui.hairline(this));
+
+        TextView pullHint = Ui.text(this, "", 13, Ui.TEXT, true);
+        pullHint.setPadding(Ui.dp(14), Ui.dp(9), Ui.dp(14), Ui.dp(9));
+        pullHint.setBackground(Ui.rect(Ui.SURFACE, 18, Ui.LINE));
+        pullHint.setVisibility(View.GONE);
+        pullHint.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        FrameLayout content = new PullRefreshLayout(this, new PullRefreshLayout.Listener() {
+            @Override public boolean canPull() {
+                return cwd != null && !selecting && listView.getVisibility() == View.VISIBLE
+                        && loading.getVisibility() != View.VISIBLE && !listView.canScrollVertically(-1);
+            }
+
+            @Override public void showPull(boolean visible, boolean ready) {
+                pullHint.setText(ready ? "놓으면 새로고침" : "당겨서 새로고침");
+                pullHint.setVisibility(visible ? View.VISIBLE : View.GONE);
+            }
+
+            @Override public void refresh() {
+                load(cwd);
+            }
+        });
+        installList(content, store.pref("file_layout", 0));
+
+        loading = new ProgressBar(this);
+        loading.setIndeterminate(true);
+        loading.getIndeterminateDrawable().setTint(Ui.ACCENT);
+        content.addView(loading, new FrameLayout.LayoutParams(Ui.dp(32), Ui.dp(32), Gravity.CENTER));
+
+        stateBox = new LinearLayout(this);
+        stateBox.setOrientation(LinearLayout.VERTICAL);
+        stateBox.setGravity(Gravity.CENTER_HORIZONTAL);
+        stateBox.setPadding(Ui.dp(32), 0, Ui.dp(32), Ui.dp(60));
+        stateText = Ui.text(this, "", 15, Ui.SUB, false);
+        stateText.setGravity(Gravity.CENTER);
+        stateText.setLineSpacing(Ui.dp(3), 1f);
+        stateBox.addView(stateText);
+        stateButton = Ui.button(this, "다시 시도", true, v -> load(cwd == null ? null : cwd));
+        stateButton2 = Ui.button(this, "홈 폴더로", false, v -> {
+            history.clear();
+            start(null);
+        });
+        LinearLayout.LayoutParams bp = Ui.lp(-2, -2);
+        bp.topMargin = Ui.dp(18);
+        stateBox.addView(stateButton, bp);
+        LinearLayout.LayoutParams bp2 = Ui.lp(-2, -2);
+        bp2.topMargin = Ui.dp(8);
+        stateBox.addView(stateButton2, bp2);
+        stateBox.setVisibility(View.GONE);
+        content.addView(stateBox, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
+        FrameLayout.LayoutParams pullParams = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        pullParams.topMargin = Ui.dp(8);
+        content.addView(pullHint, pullParams);
+        root.addView(content, Ui.lp(-1, 0));
+        ((LinearLayout.LayoutParams) content.getLayoutParams()).weight = 1;
+
+        pendingBar = new LinearLayout(this);
+        pendingBar.setGravity(Gravity.CENTER_VERTICAL);
+        pendingBar.setPadding(Ui.dp(18), Ui.dp(10), Ui.dp(8), Ui.dp(10));
+        pendingBar.setBackground(Ui.rect(Ui.SURFACE, 20, Ui.LINE));
+        pendingText = Ui.ellipsized(Ui.text(this, "", 14, Ui.TEXT, true), TextUtils.TruncateAt.END);
+        pendingBar.addView(pendingText, Ui.weight(1));
+        TextView go = Ui.button(this, "붙여넣기", true, v -> onPendingAction());
+        go.setMinHeight(Ui.dp(40));
+        go.setPadding(Ui.dp(16), 0, Ui.dp(16), 0);
+        go.setTag("go");
+        pendingBar.addView(go);
+        pendingBar.addView(Ui.iconButton(this, R.drawable.ic_close, Ui.SUB, "붙여넣기 또는 업로드 취소", v -> {
+            pendingUploads.clear();
+            App.Clip.clear();
+            updatePending();
+        }));
+        pendingBar.setVisibility(View.GONE);
+
+        taskBar = new LinearLayout(this);
+        taskBar.setGravity(Gravity.CENTER_VERTICAL);
+        taskBar.setPadding(Ui.dp(18), Ui.dp(12), Ui.dp(8), Ui.dp(12));
+        taskBar.setBackground(Ui.rect(Ui.SURFACE, 20, Ui.LINE));
+        LinearLayout tcol = new LinearLayout(this);
+        tcol.setOrientation(LinearLayout.VERTICAL);
+        taskTitle = Ui.ellipsized(Ui.text(this, "", 14, Ui.TEXT, true), TextUtils.TruncateAt.END);
+        taskSub = Ui.ellipsized(Ui.text(this, "", 12, Ui.SUB, false), TextUtils.TruncateAt.MIDDLE);
+        taskProgress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        taskProgress.getProgressDrawable().setTint(Ui.ACCENT);
+        taskProgress.setMax(1000);
+        tcol.addView(taskTitle);
+        tcol.addView(Ui.space(this, 3));
+        tcol.addView(taskSub);
+        tcol.addView(Ui.space(this, 6));
+        tcol.addView(taskProgress, Ui.lp(-1, Ui.dp(4)));
+        taskBar.addView(tcol, Ui.weight(1));
+        taskBar.addView(Ui.iconButton(this, R.drawable.ic_close, Ui.SUB, "전송 취소", v -> {
+            if (displayedTask != null) Transfers.cancel(displayedTask);
+        }));
+        taskBar.setVisibility(View.GONE);
+        taskBar.setOnClickListener(v -> startActivity(new Intent(this, HistoryActivity.class)));
+
+        LinearLayout bottom = new LinearLayout(this);
+        bottom.setOrientation(LinearLayout.VERTICAL);
+        bottom.setPadding(Ui.dp(12), 0, Ui.dp(12), Ui.dp(10));
+        LinearLayout.LayoutParams barP = Ui.lp(-1, -2);
+        barP.topMargin = Ui.dp(6);
+        bottom.addView(taskBar, barP);
+        LinearLayout.LayoutParams barP2 = Ui.lp(-1, -2);
+        barP2.topMargin = Ui.dp(6);
+        bottom.addView(pendingBar, barP2);
+        root.addView(bottom);
+
+        LinearLayout panes = new LinearLayout(this);
+        navigationPane = new LinearLayout(this);
+        navigationPane.setOrientation(LinearLayout.VERTICAL);
+        navigationPane.setBackgroundColor(Ui.SURFACE);
+        navigationPane.setPadding(Ui.dp(12), Ui.dp(20), Ui.dp(12), Ui.dp(12));
+        navigationPane.setAccessibilityPaneTitle("서버 및 즐겨찾기");
+        navigationPane.setVisibility(View.GONE);
+        panes.addView(navigationPane, new LinearLayout.LayoutParams(Ui.dp(240), -1));
+        navigationDivider = new View(this);
+        navigationDivider.setBackgroundColor(Ui.LINE);
+        panes.addView(navigationDivider, new LinearLayout.LayoutParams(Ui.dp(1), -1));
+        panes.addView(root, new LinearLayout.LayoutParams(0, -1, 1));
+        panes.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+            if (r - l != or - ol) adaptBrowser(AdaptiveLayout.widthDp(v));
+        });
+        adaptBrowser(getResources().getConfiguration().screenWidthDp);
+        setContentView(panes);
+        updatePending();
+    }
+
+    private void adaptBrowser(int widthDp) {
+        boolean wide = widthDp >= AdaptiveLayout.MEDIUM;
+        if (navigationPane.getVisibility() != View.VISIBLE && wide) renderNavigation();
+        navigationPane.setVisibility(wide ? View.VISIBLE : View.GONE);
+        navigationDivider.setVisibility(wide ? View.VISIBLE : View.GONE);
+        drawerButton.setVisibility(wide ? View.GONE : View.VISIBLE);
+        addButton.setVisibility(widthDp >= 400 ? View.VISIBLE : View.GONE);
+        updateFavoriteVisibility();
+    }
+
+    private void updateFavoriteVisibility() {
+        favScroll.setVisibility(navigationPane.getVisibility() == View.VISIBLE || favChips.getChildCount() == 0
+                ? View.GONE : View.VISIBLE);
+    }
+
+    private void installList(FrameLayout content, int layout) {
+        stopDrag();
+        if (layout == 0) {
+            ListView list = new ListView(this);
+            list.setDivider(null);
+            listView = list;
+        } else {
+            GridView grid = new GridView(this);
+            grid.setColumnWidth(Ui.dp(layout == 1 ? 94 : 150));
+            grid.setNumColumns(GridView.AUTO_FIT);
+            grid.setStretchMode(GridView.STRETCH_COLUMN_WIDTH);
+            grid.setHorizontalSpacing(Ui.dp(6));
+            grid.setVerticalSpacing(Ui.dp(6));
+            listView = grid;
+        }
+        listView.setSelector(new android.graphics.drawable.ColorDrawable(0));
+        listView.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        listView.setPadding(Ui.dp(8), Ui.dp(6), Ui.dp(8), Ui.dp(12));
+        listView.setClipToPadding(false);
+        adapter = new Adapter(layout);
+        listView.setAdapter(adapter);
+        listView.setOnItemClickListener((p, v, pos, id) -> onRowClick(shown.get(pos)));
+        listView.setOnItemLongClickListener((p, v, pos, id) -> {
+            onRowLong(shown.get(pos));
+            return true;
+        });
+        listView.setOnTouchListener(this::dragSelect);
+        content.addView(listView, 0, new FrameLayout.LayoutParams(-1, -1));
+    }
+
+    private boolean dragging, dragTarget, dragMoved;
+    private int dragLast = -1;
+    private float dragX, dragY, dragStartX, dragStartY;
+    private final Runnable dragScroll = new Runnable() {
+        @Override public void run() {
+            if (!dragging) return;
+            int h = listView.getHeight(), edge = Math.max(1, Math.min(Ui.dp(72), h / 3));
+            float y = dragY;
+            int speed = y < edge ? -Math.round(Math.min(1, (edge - y) / edge) * Ui.dp(18)) - 2
+                    : y > h - edge ? Math.round(Math.min(1, (y - (h - edge)) / edge) * Ui.dp(18)) + 2 : 0;
+            if (speed != 0) {
+                listView.scrollListBy(speed);
+                dragApply(dragPosition(dragX, y));
+            }
+            listView.postOnAnimation(this);
+        }
+    };
+
+    // In selection mode, pressing a row's check circle and dragging up or down selects (or unselects) every row passed.
+    private boolean dragSelect(View v, android.view.MotionEvent ev) {
+        switch (ev.getActionMasked()) {
+            case android.view.MotionEvent.ACTION_DOWN: {
+                if (!selecting) return false;
+                int pos = listView.pointToPosition((int) ev.getX(), (int) ev.getY());
+                if (pos < 0 || pos >= shown.size()) return false;
+                View child = listView.getChildAt(pos - listView.getFirstVisiblePosition());
+                if (!(child instanceof Row)) return false;
+                android.graphics.Rect r = new android.graphics.Rect();
+                Row row = (Row) child;
+                row.check.getHitRect(r);
+                View parent = (View) row.check.getParent();
+                int ox = child.getLeft() + (parent == child ? 0 : parent.getLeft());
+                int oy = child.getTop() + (parent == child ? 0 : parent.getTop());
+                r.offset(ox, oy);
+                r.inset(-Ui.dp(14), -Ui.dp(14));
+                if (!r.contains((int) ev.getX(), (int) ev.getY())) return false;
+                dragging = true;
+                dragMoved = false;
+                dragTarget = !selected.contains(shown.get(pos).path);
+                dragLast = -1;
+                dragStartX = ev.getX();
+                dragStartY = ev.getY();
+                listView.requestDisallowInterceptTouchEvent(true);
+                dragApply(pos);
+                return true;
+            }
+            case android.view.MotionEvent.ACTION_MOVE:
+                if (!dragging) return false;
+                dragX = ev.getX();
+                dragY = ev.getY();
+                if (!dragMoved) {
+                    int slop = android.view.ViewConfiguration.get(this).getScaledTouchSlop();
+                    if (Math.hypot(dragX - dragStartX, dragY - dragStartY) < slop) return true;
+                    dragMoved = true;
+                    listView.postOnAnimation(dragScroll);
+                }
+                dragApply(dragPosition(dragX, dragY));
+                return true;
+            case android.view.MotionEvent.ACTION_UP:
+            case android.view.MotionEvent.ACTION_CANCEL:
+                if (!dragging) return false;
+                stopDrag();
+                if (selected.isEmpty()) selecting = false;
+                refreshSelection();
+                return true;
+            default:
+                return dragging;
+        }
+    }
+
+    private int dragPosition(float x, float y) {
+        int pos = listView.pointToPosition((int) x, (int) y);
+        if (pos != AbsListView.INVALID_POSITION) return pos;
+        float distance = Float.MAX_VALUE;
+        for (int i = 0; i < listView.getChildCount(); i++) {
+            View child = listView.getChildAt(i);
+            if (x < child.getLeft() || x >= child.getRight()) continue;
+            float dy = Math.max(child.getTop() - y, y - child.getBottom());
+            if (dy < distance) {
+                pos = listView.getFirstVisiblePosition() + i;
+                distance = dy;
+            }
+        }
+        return pos;
+    }
+
+    private void stopDrag() {
+        if (!dragging) return;
+        dragging = false;
+        listView.removeCallbacks(dragScroll);
+        listView.requestDisallowInterceptTouchEvent(false);
+    }
+
+    private void dragApply(int pos) {
+        if (pos < 0 || pos >= shown.size()) return;
+        int from = dragLast < 0 ? pos : dragLast;
+        dragLast = pos;
+        boolean changed = false;
+        for (int i = Math.min(from, pos); i <= Math.max(from, pos); i++) {
+            String path = shown.get(i).path;
+            changed |= dragTarget ? selected.add(path) : selected.remove(path);
+        }
+        if (changed) {
+            countView.setText(selected.size() + "개 선택됨");
+            adapter.notifyDataSetChanged();
+        }
+    }
+
+    private class Adapter extends BaseAdapter {
+        private final int layout;
+
+        Adapter(int layout) { this.layout = layout; }
+
+        @Override public int getCount() { return shown.size(); }
+        @Override public Object getItem(int i) { return shown.get(i); }
+        @Override public long getItemId(int i) { return i; }
+
+        @Override
+        public View getView(int pos, View convert, ViewGroup parent) {
+            Row r = convert instanceof Row ? (Row) convert : new Row(BrowserActivity.this, layout);
+            r.bind(shown.get(pos));
+            return r;
+        }
+    }
+
+    private class Row extends LinearLayout {
+        final FrameLayout tile, check;
+        final ImageView ico, tick, thumbnail;
+        final TextView ext, name, meta;
+
+        Row(Context c, int layout) {
+            super(c);
+            boolean grid = layout != 0;
+            setOrientation(grid ? VERTICAL : HORIZONTAL);
+            setGravity(Gravity.CENTER_VERTICAL);
+            setPadding(Ui.dp(grid ? 5 : 10), Ui.dp(grid ? 5 : 9), Ui.dp(grid ? 5 : 12), Ui.dp(grid ? 5 : 9));
+            tile = new FrameLayout(c);
+            ico = new ImageView(c);
+            tile.addView(ico, new FrameLayout.LayoutParams(Ui.dp(22), Ui.dp(22), Gravity.CENTER));
+            ext = Ui.text(c, "", 10, Ui.SUB, true);
+            ext.setTypeface(android.graphics.Typeface.MONOSPACE, android.graphics.Typeface.BOLD);
+            ext.setGravity(Gravity.CENTER);
+            tile.addView(ext, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
+            thumbnail = new ImageView(c);
+            thumbnail.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            thumbnail.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
+            tile.addView(thumbnail, new FrameLayout.LayoutParams(-1, -1));
+            addView(tile, Ui.lp(grid ? -1 : Ui.dp(44), Ui.dp(layout == 2 ? 136 : grid ? 86 : 44)));
+            LinearLayout col = new LinearLayout(c);
+            col.setOrientation(VERTICAL);
+            LinearLayout.LayoutParams cp = grid ? Ui.lp(-1, -2) : Ui.weight(1);
+            if (grid) cp.topMargin = Ui.dp(5);
+            else cp.leftMargin = Ui.dp(14);
+            name = Ui.ellipsized(Ui.text(c, "", grid ? 13 : 16, Ui.TEXT, false), TextUtils.TruncateAt.MIDDLE);
+            meta = Ui.ellipsized(Ui.text(c, "", 12.5f, Ui.SUB, false), TextUtils.TruncateAt.END);
+            col.addView(name);
+            col.addView(Ui.space(c, 4));
+            col.addView(meta);
+            addView(col, cp);
+            check = new FrameLayout(c);
+            tick = new ImageView(c);
+            tick.setImageResource(R.drawable.ic_check);
+            tick.setColorFilter(Ui.ON_PRIMARY);
+            check.addView(tick, new FrameLayout.LayoutParams(Ui.dp(14), Ui.dp(14), Gravity.CENTER));
+            if (grid) {
+                FrameLayout.LayoutParams p = new FrameLayout.LayoutParams(Ui.dp(22), Ui.dp(22), Gravity.TOP | Gravity.END);
+                p.setMargins(0, Ui.dp(4), Ui.dp(4), 0);
+                tile.addView(check, p);
+            } else {
+                addView(check, Ui.lp(Ui.dp(22), Ui.dp(22)));
+            }
+        }
+
+        void bind(RemoteEntry e) {
+            boolean sel = selected.contains(e.path);
+            setBackground(Ui.ripple(sel ? Ui.rect(Ui.SELECT, 14, 0) : null, 14));
+            tile.setBackground(Ui.rect(Ui.dark ? 0xFF1F1F1D : 0xFFF1EFEA, 12, 0));
+            if (e.dir) {
+                ico.setVisibility(VISIBLE);
+                ico.setImageResource(R.drawable.ic_folder);
+                ico.setColorFilter(Ui.ACCENT);
+                ext.setVisibility(GONE);
+            } else {
+                ico.setVisibility(GONE);
+                ext.setVisibility(VISIBLE);
+                ext.setText(extOf(e.name));
+            }
+            name.setText(e.name);
+            String d = Ui.date(e.mtime);
+            String m = e.dir ? (d.isEmpty() ? "폴더" : "폴더  ·  " + d)
+                    : Ui.size(e.size) + (d.isEmpty() ? "" : "  ·  " + d);
+            if (e.link) m += "  ·  링크";
+            String where = deepActive() ? relativeDir(e) : "";
+            meta.setText(where.isEmpty() ? m : "↳ " + where + "  ·  " + m);
+            MediaPreview.thumbnail(thumbnail, server, e);
+            check.setVisibility(selecting ? VISIBLE : GONE);
+            check.setBackground(sel ? Ui.rect(Ui.ACCENT, 11, 0) : Ui.rect(0, 11, Ui.SUB));
+            tick.setVisibility(sel ? VISIBLE : INVISIBLE);
+            tick.setColorFilter(Ui.dark ? 0xFF0F0F0E : 0xFFFFFFFF);
+        }
+    }
+
+    private static String extOf(String n) {
+        int i = n.lastIndexOf('.');
+        if (i <= 0 || i == n.length() - 1) return "·";
+        String e = n.substring(i + 1).toUpperCase(Locale.ROOT);
+        return e.length() > 4 ? e.substring(0, 4) : e;
+    }
+
+    // ------------------------------------------------------------ navigation
+
+    private void start(final String path) {
+        showLoading();
+        final int my = ++gen;
+        App.io(() -> {
+            try {
+                client = App.connected(this, server);
+                String target = path;
+                if (target == null || target.isEmpty()) target = server.startPath;
+                if (target == null || target.isEmpty()) target = client.home();
+                if (target.startsWith("~")) target = client.home() + target.substring(1);
+                final String t = target;
+                List<RemoteEntry> l = client.list(t);
+                App.ui(() -> {
+                    if (my != gen) return;
+                    cwd = t;
+                    entries = l;
+                    afterLoad();
+                });
+            } catch (Exception e) {
+                App.ui(() -> {
+                    if (my == gen) showError(e);
+                });
+            }
+        });
+    }
+
+    private void go(String path) {
+        if (cwd != null && !cwd.equals(path)) history.push(cwd);
+        load(path);
+    }
+
+    private void load(final String path) {
+        if (path == null) {
+            start(null);
+            return;
+        }
+        showLoading();
+        final int my = ++gen;
+        App.io(() -> {
+            try {
+                client = App.connected(this, server);
+                List<RemoteEntry> l = client.list(path);
+                App.ui(() -> {
+                    if (my != gen) return;
+                    cwd = path;
+                    entries = l;
+                    afterLoad();
+                });
+            } catch (Exception e) {
+                App.ui(() -> {
+                    if (my == gen) showError(e);
+                });
+            }
+        });
+    }
+
+    private void afterLoad() {
+        selected.clear();
+        selecting = false;
+        closeSearch();
+        Bundle restored = restoredFolder;
+        restoredFolder = null;
+        if (restored != null && !cwd.equals(restored.getString("folder"))) restored = null;
+        if (restored != null) {
+            ArrayList<String> selection = restored.getStringArrayList("selection");
+            if (selection != null) {
+                selected.addAll(selection);
+                selecting = !selected.isEmpty();
+            }
+            if (restored.getBoolean("searchOpen")) {
+                searchField.setVisibility(View.VISIBLE);
+                searchOptions.setVisibility(View.VISIBLE);
+                searchField.setText(restored.getString("search", ""));
+            }
+        }
+        applyFilter();
+        updateChrome();
+        loading.setVisibility(View.GONE);
+        int position = restored == null ? 0 : restored.getInt("firstFile");
+        if (listView instanceof ListView && restored != null) {
+            ((ListView) listView).setSelectionFromTop(position, restored.getInt("firstFileTop"));
+        } else listView.setSelection(position);
+    }
+
+    private void showLoading() {
+        loading.setVisibility(View.VISIBLE);
+        stateBox.setVisibility(View.GONE);
+        listView.setVisibility(View.INVISIBLE);
+    }
+
+    private void showError(Exception e) {
+        loading.setVisibility(View.GONE);
+        listView.setVisibility(View.GONE);
+        stateBox.setVisibility(View.VISIBLE);
+        String m = e.getMessage() == null ? e.toString() : e.getMessage();
+        stateText.setText(m);
+        stateText.setTextColor(Ui.DANGER);
+        stateButton.setVisibility(View.VISIBLE);
+        if (e instanceof SftpClient.HostKeyChanged) {
+            SftpClient.HostKeyChanged key = (SftpClient.HostKeyChanged) e;
+            stateButton.setText("새 호스트 키 확인");
+            stateButton.setOnClickListener(v -> Ui.confirm(this, "호스트 키 변경",
+                    "서버 관리자에게 확인한 지문과 아래 지문이 일치할 때만 승인하세요.\n\n" + key.offered,
+                    "확인한 키로 연결", true, () -> {
+                        if (!store.replaceHost(key.endpoint, key.previous, key.offered)) {
+                            Ui.toast(this, "저장된 키가 변경됐어요. 다시 연결해 주세요");
+                        }
+                        App.drop(server.id);
+                        retryLoad();
+                    }));
+        } else {
+            stateButton.setText("다시 시도");
+            stateButton.setOnClickListener(v -> retryLoad());
+        }
+        stateButton2.setVisibility(e instanceof SftpClient.HostKeyChanged ? View.GONE : View.VISIBLE);
+        if (cwd != null) updateChrome();
+        else titleView.setText("연결 실패");
+    }
+
+    private void retryLoad() {
+        if (cwd == null) start(getIntent().getStringExtra("path"));
+        else load(cwd);
+    }
+
+    private void applyFilter() {
+        stopDrag();
+        shown.clear();
+        boolean hidden = store.showHidden();
+        boolean deep = deepActive();
+        for (RemoteEntry e : deep ? deepResults : entries) {
+            if (!hidden && e.name.startsWith(".")) continue;
+            if (!query.isEmpty() && !e.name.toLowerCase(Locale.getDefault()).contains(query)) continue;
+            shown.add(e);
+        }
+        sortEntries(shown, store.sortMode());
+        adapter.notifyDataSetChanged();
+        listView.setVisibility(View.VISIBLE);
+        if (shown.isEmpty()) {
+            stateBox.setVisibility(View.VISIBLE);
+            stateText.setTextColor(Ui.SUB);
+            stateText.setText(query.isEmpty() ? "비어 있는 폴더예요"
+                    : deepRunning ? "하위 폴더까지 찾는 중이에요…" : "'" + query + "'와 일치하는 항목이 없어요");
+            stateButton.setVisibility(View.GONE);
+            stateButton2.setVisibility(View.GONE);
+        } else {
+            stateBox.setVisibility(View.GONE);
+            stateButton.setVisibility(View.VISIBLE);
+            stateButton2.setVisibility(View.VISIBLE);
+        }
+
+    }
+
+    static void sortEntries(List<RemoteEntry> files, int mode) {
+        Collections.sort(files, (a, b) -> {
+            if (a.dir != b.dir) return a.dir ? -1 : 1;
+            if (mode == 1 && a.mtime != b.mtime) return Long.compare(b.mtime, a.mtime);
+            if (mode == 2 && !a.dir && a.size != b.size) return Long.compare(b.size, a.size);
+            return a.name.compareToIgnoreCase(b.name);
+        });
+    }
+
+    private void updateChrome() {
+        if (cwd == null) return;
+        titleView.setText(cwd.equals("/") ? "/" : Paths.name(cwd));
+        crumbs.removeAllViews();
+        List<String> chain = Paths.chain(cwd);
+        int first = server.isLocal() ? Math.max(0, chain.indexOf(server.startPath)) : 0;
+        for (int i = first; i < chain.size(); i++) {
+            final String p = chain.get(i);
+            boolean last = i == chain.size() - 1;
+            if (i > first) crumbs.addView(Ui.text(this, "›", 13, Ui.SUB, false), Ui.lp(-2, -2));
+            TextView t = Ui.mono(this, i == first && server.isLocal() ? "내 휴대폰" : i == 0 ? "/" : Paths.name(p),
+                    13, last ? Ui.TEXT : Ui.SUB);
+            if (last) t.setTypeface(android.graphics.Typeface.MONOSPACE, android.graphics.Typeface.BOLD);
+            t.setPadding(Ui.dp(7), Ui.dp(8), Ui.dp(7), Ui.dp(8));
+            t.setOnClickListener(v -> {
+                if (!p.equals(cwd)) go(p);
+            });
+            crumbs.addView(t);
+        }
+        crumbScroll.post(() -> crumbScroll.fullScroll(View.FOCUS_RIGHT));
+
+        boolean fav = store.isFavorite(server.id, cwd);
+        Ui.setIcon(starButton, fav ? R.drawable.ic_star_on : R.drawable.ic_star, fav ? Ui.ACCENT : Ui.TEXT);
+        starButton.setContentDescription(fav ? "즐겨찾기 해제" : "즐겨찾기 추가");
+        renderFavChips();
+        if (navigationPane.getVisibility() == View.VISIBLE) renderNavigation();
+        normalBar.setVisibility(selecting ? View.GONE : View.VISIBLE);
+        selBar.setVisibility(selecting ? View.VISIBLE : View.GONE);
+        countView.setText(selected.size() + "개 선택됨");
+        updatePending();
+    }
+
+    private void renderFavChips() {
+        favChips.removeAllViews();
+        List<Store.Fav> favs = store.favorites(server.id);
+        for (final Store.Fav f : favs) {
+            boolean here = f.path.equals(cwd);
+            LinearLayout chip = new LinearLayout(this);
+            chip.setGravity(Gravity.CENTER_VERTICAL);
+            chip.setPadding(Ui.dp(10), Ui.dp(7), Ui.dp(14), Ui.dp(7));
+            Ui.press(chip, here ? Ui.SELECT : Ui.SURFACE, 16, here ? Ui.ACCENT : Ui.LINE);
+            chip.addView(Ui.icon(this, R.drawable.ic_star_on, Ui.ACCENT, 14), Ui.lp(Ui.dp(14), Ui.dp(14)));
+            TextView t = Ui.text(this, f.name == null || f.name.isEmpty() ? f.path : f.name, 13, Ui.TEXT, true);
+            t.setPadding(Ui.dp(6), 0, 0, 0);
+            chip.addView(t);
+            chip.setOnClickListener(v -> {
+                if (!f.path.equals(cwd)) go(f.path);
+            });
+            chip.setOnLongClickListener(v -> {
+                Ui.confirm(this, "즐겨찾기 삭제", f.path, "삭제", true, () -> {
+                    store.toggleFavorite(f.serverId, f.path, f.name);
+                    updateChrome();
+                });
+                return true;
+            });
+            LinearLayout.LayoutParams lp = Ui.lp(-2, -2);
+            lp.rightMargin = Ui.dp(8);
+            favChips.addView(chip, lp);
+        }
+        updateFavoriteVisibility();
+    }
+
+    private void toggleFavorite() {
+        if (cwd == null) return;
+        boolean on = store.toggleFavorite(server.id, cwd, cwd.equals("/") ? server.label() : Paths.name(cwd));
+        Ui.toast(this, on ? "즐겨찾기에 추가했어요" : "즐겨찾기에서 뺐어요");
+        updateChrome();
+    }
+
+    private void toggleSearch() {
+        if (searchField.getVisibility() == View.VISIBLE) {
+            closeSearch();
+            applyFilter();
+        } else {
+            searchField.setVisibility(View.VISIBLE);
+            searchOptions.setVisibility(View.VISIBLE);
+            searchField.requestFocus();
+            ((android.view.inputmethod.InputMethodManager) getSystemService(INPUT_METHOD_SERVICE))
+                    .showSoftInput(searchField, 0);
+        }
+    }
+
+    private boolean deepEnabled() {
+        return !server.isCloud() && store.pref("search_deep", 0) == 1;
+    }
+
+    private boolean deepActive() {
+        return deepEnabled() && !query.isEmpty() && (deepRunning || deepDone);
+    }
+
+    private void updateDeepToggle() {
+        deepToggle.setVisibility(server.isCloud() ? View.GONE : View.VISIBLE);
+        boolean on = deepEnabled();
+        deepToggle.setText(on ? "✓ 하위 폴더 포함" : "하위 폴더 포함");
+        deepToggle.setTextColor(on ? Ui.ACCENT : Ui.TEXT);
+        deepToggle.setBackground(Ui.rect(on ? Ui.SELECT : Ui.SURFACE, 16, on ? Ui.ACCENT : Ui.LINE));
+        deepToggle.setContentDescription("하위 폴더까지 검색 " + (on ? "켜짐" : "꺼짐"));
+    }
+
+    private void stopDeepSearch(boolean keepResults) {
+        deepGen++;
+        RemoteClient previous = deepClient;
+        deepClient = null;
+        if (previous != null) App.io(previous::close);
+        boolean wasRunning = deepRunning;
+        deepRunning = false;
+        deepStop.setVisibility(View.GONE);
+        if (keepResults && wasRunning) {
+            deepDone = true;
+            deepStatus.setText("중지됨 · " + deepResults.size() + "개 · 폴더 " + deepFolders + "개 확인");
+            applyFilter();
+            return;
+        }
+        deepDone = false;
+        deepResults.clear();
+        deepFolders = 0;
+        deepStatus.setText("");
+    }
+
+    private void startDeepSearch() {
+        if (cwd == null || query.isEmpty() || !deepEnabled()) return;
+        stopDeepSearch(false);
+        final int my = deepGen;
+        final String root = cwd, needle = query;
+        final boolean hidden = store.showHidden();
+        final RemoteClient c = App.newClient(this, server);
+        deepClient = c;
+        deepRunning = true;
+        deepDone = true;
+        deepStop.setVisibility(View.VISIBLE);
+        deepStatus.setText("하위 폴더까지 찾는 중…");
+        applyFilter();
+        App.io(() -> {
+            if (my != deepGen) return;
+            java.util.ArrayDeque<String[]> queue = new java.util.ArrayDeque<>();
+            queue.add(new String[]{root, "0"});
+            java.util.HashSet<String> seen = new java.util.HashSet<>();
+            seen.add(root);
+            List<RemoteEntry> batch = new ArrayList<>();
+            int folders = 0, found = 0, skipped = 0;
+            boolean depthLimited = false;
+            String failure = null;
+            try {
+                if (server.credentialsError != null) throw new IOException(server.credentialsError);
+                c.connect();
+                while (!queue.isEmpty() && my == deepGen && found < 5000) {
+                    String[] item = queue.poll();
+                    int depth = Integer.parseInt(item[1]);
+                    List<RemoteEntry> list;
+                    try {
+                        list = c.list(item[0]);
+                    } catch (IOException e) {
+                        if (item[0].equals(root)) throw e;
+                        skipped++;
+                        continue;
+                    }
+                    if (my != deepGen) break;
+                    folders++;
+                    for (RemoteEntry e : list) {
+                        if (my != deepGen || found >= 5000) break;
+                        if (!hidden && e.name.startsWith(".")) continue;
+                        if (e.name.toLowerCase(Locale.getDefault()).contains(needle)) {
+                            batch.add(e);
+                            found++;
+                        }
+                        if (e.dir && !e.link && seen.add(e.path)) {
+                            if (depth < 15) queue.add(new String[]{e.path, String.valueOf(depth + 1)});
+                            else depthLimited = true;
+                        }
+                    }
+                    final List<RemoteEntry> out = batch.isEmpty() ? null : new ArrayList<>(batch);
+                    batch.clear();
+                    final int scanned = folders;
+                    final String where = item[0];
+                    App.ui(() -> {
+                        if (my != deepGen) return;
+                        deepFolders = scanned;
+                        if (out != null) deepResults.addAll(out);
+                        deepStatus.setText(deepResults.size() + "개 찾음 · 폴더 " + scanned + "개 확인 중 · " + Paths.name(where));
+                        long now = android.os.SystemClock.uptimeMillis();
+                        if (out != null && now - deepPaint > 300) {
+                            deepPaint = now;
+                            applyFilter();
+                        }
+                    });
+                }
+            } catch (IOException | RuntimeException e) {
+                failure = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+            } finally {
+                c.close();
+            }
+            final String error = failure;
+            final int total = folders;
+            final boolean capped = found >= 5000;
+            final int skippedCount = skipped;
+            final boolean depthCapped = depthLimited;
+            App.ui(() -> {
+                if (my != deepGen) return;
+                deepClient = null;
+                deepRunning = false;
+                deepStop.setVisibility(View.GONE);
+                deepStatus.setText(error != null ? "검색할 수 없어요: " + error
+                        : deepResults.size() + "개 · 폴더 " + total + "개 확인" + (capped ? " · 최대 5,000개" : "")
+                        + (depthCapped ? " · 깊이 제한" : "") + (skippedCount > 0 ? " · 열지 못한 폴더 " + skippedCount + "개" : ""));
+                applyFilter();
+            });
+        });
+    }
+
+    private String relativeDir(RemoteEntry e) {
+        String parent = Paths.parent(e.path);
+        if (parent == null || parent.equals(cwd)) return "";
+        String base = cwd == null || cwd.equals("/") ? "" : cwd;
+        return parent.startsWith(base + "/") ? parent.substring(base.length() + 1) : parent;
+    }
+
+    private void closeSearch() {
+        App.cancelUi(deepStart);
+        stopDeepSearch(false);
+        if (searchField.getVisibility() == View.VISIBLE || !query.isEmpty()) {
+            searchOptions.setVisibility(View.GONE);
+            query = "";
+            searchField.setText("");
+            searchField.setVisibility(View.GONE);
+            Ui.hideKeyboard(searchField);
+        }
+    }
+
+    private void showDrawer() {
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setBackgroundColor(Ui.SURFACE);
+        panel.setPadding(Ui.dp(12), Ui.dp(40), Ui.dp(12), Ui.dp(16));
+        panel.setClickable(true);
+        final android.app.Dialog d = new android.app.Dialog(this, android.R.style.Theme_DeviceDefault_Dialog_NoActionBar);
+        d.getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT));
+        d.getWindow().setDimAmount(0.45f);
+        d.getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+        populateNavigation(panel, d::dismiss);
+
+        FrameLayout wrap = new FrameLayout(this);
+        int width = normalBar.getWidth();
+        if (width == 0) width = getResources().getDisplayMetrics().widthPixels;
+        wrap.addView(panel, new FrameLayout.LayoutParams(Math.min(Ui.dp(300), width * 4 / 5), -1, Gravity.START));
+        wrap.setOnClickListener(v -> d.dismiss());
+        d.setContentView(wrap);
+        d.getWindow().setLayout(-1, -1);
+        d.getWindow().setGravity(Gravity.START);
+        d.show();
+    }
+
+    private void renderNavigation() {
+        navigationPane.removeAllViews();
+        populateNavigation(navigationPane, () -> {});
+    }
+
+    private void populateNavigation(LinearLayout panel, Runnable close) {
+        TextView head = Ui.text(this, "서버", 12, Ui.SUB, true);
+        head.setAccessibilityHeading(true);
+        head.setPadding(Ui.dp(10), 0, 0, Ui.dp(8));
+        panel.addView(head);
+        LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        List<Server> all = new ArrayList<>();
+        all.add(store.server(Server.LOCAL_ID));
+        all.addAll(store.servers());
+        for (final Server sv : all) {
+            boolean cur = sv.id.equals(server.id);
+            LinearLayout row = new LinearLayout(this);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setMinimumHeight(Ui.dp(48));
+            row.setSelected(cur);
+            row.setPadding(Ui.dp(10), Ui.dp(12), Ui.dp(10), Ui.dp(12));
+            Ui.press(row, cur ? Ui.SELECT : android.graphics.Color.TRANSPARENT, 12, 0);
+            row.addView(Ui.icon(this, sv.isLocal() ? R.drawable.ic_folder : R.drawable.ic_server, cur ? Ui.ACCENT : Ui.SUB, 20));
+            TextView t = Ui.ellipsized(Ui.text(this, sv.isLocal() ? "내 휴대폰" : sv.label(), 15, Ui.TEXT, cur),
+                    TextUtils.TruncateAt.END);
+            t.setPadding(Ui.dp(12), 0, 0, 0);
+            row.addView(t, Ui.weight(1));
+            row.setOnClickListener(v -> {
+                close.run();
+                if (sv.id.equals(server.id)) return;
+                switchServer(sv, null);
+            });
+            list.addView(row);
+        }
+        List<Store.Fav> favs = store.favorites();
+        if (!favs.isEmpty()) {
+            TextView fh = Ui.text(this, "즐겨찾기", 12, Ui.SUB, true);
+            fh.setAccessibilityHeading(true);
+            fh.setPadding(Ui.dp(10), Ui.dp(18), 0, Ui.dp(8));
+            list.addView(fh);
+        }
+        for (final Store.Fav f : favs) {
+            final Server owner = store.server(f.serverId);
+            if (owner == null) continue;
+            LinearLayout row = new LinearLayout(this);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setMinimumHeight(Ui.dp(48));
+            row.setPadding(Ui.dp(10), Ui.dp(10), Ui.dp(10), Ui.dp(10));
+            Ui.press(row, android.graphics.Color.TRANSPARENT, 12, 0);
+            row.addView(Ui.icon(this, R.drawable.ic_star_on, Ui.ACCENT, 20));
+            LinearLayout col = new LinearLayout(this);
+            col.setOrientation(LinearLayout.VERTICAL);
+            col.setPadding(Ui.dp(12), 0, 0, 0);
+            col.addView(Ui.ellipsized(Ui.text(this, owner.isLocal() ? "내 휴대폰" : owner.label(), 11.5f, Ui.SUB, false),
+                    TextUtils.TruncateAt.END));
+            col.addView(Ui.space(this, 2));
+            col.addView(Ui.ellipsized(Ui.text(this, f.path, 14, Ui.TEXT, true), TextUtils.TruncateAt.MIDDLE));
+            row.addView(col, Ui.weight(1));
+            row.setOnClickListener(v -> {
+                close.run();
+                if (owner.id.equals(server.id)) {
+                    if (!f.path.equals(cwd)) go(f.path);
+                    return;
+                }
+                switchServer(owner, f.path);
+            });
+            list.addView(row);
+        }
+        android.widget.ScrollView sc = new android.widget.ScrollView(this);
+        sc.addView(list);
+        panel.addView(sc, new LinearLayout.LayoutParams(-1, 0, 1));
+        panel.addView(Ui.hairline(this));
+        panel.addView(Ui.button(this, "재생 기록", false, v -> {
+            close.run();
+            startActivity(new Intent(this, PlaybackHistoryActivity.class));
+        }), Ui.lp(-1, -2));
+        LinearLayout home = new LinearLayout(this);
+        home.setGravity(Gravity.CENTER_VERTICAL);
+        home.setMinimumHeight(Ui.dp(48));
+        home.setPadding(Ui.dp(10), Ui.dp(14), Ui.dp(10), Ui.dp(6));
+        home.addView(Ui.icon(this, R.drawable.ic_server, Ui.ACCENT, 20));
+        TextView ht = Ui.text(this, "서버 목록으로", 15, Ui.ACCENT, true);
+        ht.setPadding(Ui.dp(12), 0, 0, 0);
+        home.addView(ht);
+        home.setOnClickListener(v -> {
+            close.run();
+            startActivity(new Intent(this, ServerListActivity.class).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP));
+            finish();
+        });
+        panel.addView(home);
+    }
+
+    private void switchServer(Server target, String path) {
+        if (target.isLocal() && !ServerListActivity.hasStorageAccess(this)) {
+            if (!pendingUploads.isEmpty()) {
+                Ui.toast(this, "휴대폰 저장소는 서버 목록에서 파일 접근 권한을 허용한 뒤 열어 주세요");
+                return;
+            }
+            startActivity(new Intent(this, ServerListActivity.class).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP));
+        } else {
+            Intent intent = new Intent(this, BrowserActivity.class).putExtra("id", target.id).putExtra("path", path);
+            if (!pendingUploads.isEmpty()) {
+                ClipData clip = ClipData.newRawUri("upload", pendingUploads.get(0));
+                for (int i = 1; i < pendingUploads.size(); i++) clip.addItem(new ClipData.Item(pendingUploads.get(i)));
+                intent.setClipData(clip);
+                intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION).putExtra("upload", true);
+            }
+            startActivity(intent);
+        }
+        finish();
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (selecting) {
+            clearSelection();
+        } else if (searchField.getVisibility() == View.VISIBLE) {
+            closeSearch();
+            applyFilter();
+        } else if (!history.isEmpty()) {
+            load(history.pop());
+        } else {
+            finish();
+        }
+    }
+
+    // ------------------------------------------------------------- selection
+
+    private void onRowClick(RemoteEntry e) {
+        if (selecting) {
+            toggle(e);
+        } else if (e.dir) {
+            go(e.path);
+        } else if (MediaPreview.supports(e)) {
+            GalleryActivity.open(this, server, e, query, shown);
+        } else if (isPdf(e)) {
+            openPdf(e);
+        } else if (isText(e) || isEpub(e)) {
+            openReader(e);
+        } else {
+            fileSheet(e);
+        }
+    }
+
+    private void onRowLong(RemoteEntry e) {
+        if (!selecting) {
+            selecting = true;
+            selected.add(e.path);
+            refreshSelection();
+        } else {
+            toggle(e);
+        }
+    }
+
+    private void toggle(RemoteEntry e) {
+        if (!selected.remove(e.path)) selected.add(e.path);
+        if (selected.isEmpty()) selecting = false;
+        refreshSelection();
+    }
+
+    private void refreshSelection() {
+        normalBar.setVisibility(selecting ? View.GONE : View.VISIBLE);
+        selBar.setVisibility(selecting ? View.VISIBLE : View.GONE);
+        countView.setText(selected.size() + "개 선택됨");
+        adapter.notifyDataSetChanged();
+    }
+
+    private void clearSelection() {
+        selected.clear();
+        selecting = false;
+        refreshSelection();
+    }
+
+    private List<RemoteEntry> selectedEntries() {
+        List<RemoteEntry> out = new ArrayList<>();
+        Set<String> done = new HashSet<>();
+        for (RemoteEntry e : entries) if (selected.contains(e.path) && done.add(e.path)) out.add(e);
+        for (RemoteEntry e : deepResults) if (selected.contains(e.path) && done.add(e.path)) out.add(e);
+        return out;
+    }
+
+    private void selectionMore() {
+        final List<RemoteEntry> sel = selectedEntries();
+        Ui.Sheet s = new Ui.Sheet(this, sel.size() + "개 선택됨", null);
+        s.item(R.drawable.ic_select, "모두 선택", false, () -> {
+            for (RemoteEntry e : shown) selected.add(e.path);
+            selecting = true;
+            refreshSelection();
+        });
+        if (sel.size() == 1) {
+            final RemoteEntry e = sel.get(0);
+            if (MediaPreview.supports(e)) s.item(R.drawable.ic_file, "파일 작업", false, () -> fileSheet(e));
+            s.item(R.drawable.ic_edit, "이름 변경", false, () -> rename(e));
+            s.item(R.drawable.ic_info, "정보", false, () -> info(e));
+        }
+        s.show();
+    }
+
+    // ----------------------------------------------------------------- menus
+
+    private void addMenu() {
+        new Ui.Sheet(this, "추가", null)
+                .item(R.drawable.ic_new_folder, "새 폴더", false, this::newFolder)
+                .item(R.drawable.ic_upload, "기기에서 파일 업로드", false, () -> {
+                    Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                            .setType("*/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+                    startActivityForResult(i, REQ_UPLOAD);
+                })
+                .show();
+    }
+
+    private void moreMenu() {
+        int mode = store.sortMode();
+        Ui.Sheet menu = new Ui.Sheet(this, "파일 화면 메뉴", null);
+        String path = cwd;
+        if (path != null) {
+            menu.item(R.drawable.ic_copy, "현재 경로 복사", false, () -> copyFolderPath(path)).divider();
+        }
+        if (getResources().getConfiguration().screenWidthDp < 400) {
+            menu.item(R.drawable.ic_add, "파일 또는 폴더 추가", false, this::addMenu).divider();
+        }
+        menu
+                .item(R.drawable.ic_file, "파일 보기 방식", false, this::layoutMenu)
+                .item(R.drawable.ic_sort, (mode == 0 ? "✓ " : "") + "이름순", false, () -> sort(0))
+                .item(R.drawable.ic_sort, (mode == 1 ? "✓ " : "") + "최신순", false, () -> sort(1))
+                .item(R.drawable.ic_sort, (mode == 2 ? "✓ " : "") + "크기순", false, () -> sort(2))
+                .divider()
+                .item(R.drawable.ic_file, store.showHidden() ? "숨김 파일 감추기" : "숨김 파일 표시", false, () -> {
+                    store.setShowHidden(!store.showHidden());
+                    applyFilter();
+                })
+                .item(R.drawable.ic_refresh, "새로고침", false, () -> load(cwd))
+                .item(R.drawable.ic_history, "전송 관리", false, () -> startActivity(new Intent(this, HistoryActivity.class)))
+                .item(R.drawable.ic_select, "모두 선택", false, () -> {
+                    for (RemoteEntry e : shown) selected.add(e.path);
+                    selecting = !selected.isEmpty();
+                    refreshSelection();
+                })
+                .divider()
+                .item(R.drawable.ic_close, "연결 끊기", true, () -> {
+                    App.drop(server.id);
+                    finish();
+                })
+                .show();
+    }
+
+    private void copyFolderPath(String path) {
+        ClipboardManager clipboard = getSystemService(ClipboardManager.class);
+        if (clipboard == null) {
+            Ui.toast(this, "클립보드를 사용할 수 없어요");
+            return;
+        }
+        clipboard.setPrimaryClip(ClipData.newPlainText("폴더 경로", path));
+        if (Build.VERSION.SDK_INT < 33) Ui.toast(this, "현재 경로를 복사했어요");
+    }
+
+    private void layoutMenu() {
+        int current = store.pref("file_layout", 0);
+        String[] labels = {"목록", "작은 썸네일", "큰 썸네일"};
+        Ui.Sheet sheet = new Ui.Sheet(this, "파일 보기 방식", null);
+        for (int i = 0; i < labels.length; i++) {
+            final int mode = i;
+            sheet.item(i == current ? R.drawable.ic_check : R.drawable.ic_file, labels[i], false, () -> {
+                if (mode == current) return;
+                store.setPref("file_layout", mode);
+                FrameLayout content = (FrameLayout) listView.getParent();
+                int position = listView.getFirstVisiblePosition();
+                int visibility = listView.getVisibility();
+                content.removeView(listView);
+                installList(content, mode);
+                listView.setVisibility(visibility);
+                listView.setSelection(position);
+            });
+        }
+        sheet.show();
+    }
+
+    private void sort(int m) {
+        store.setSortMode(m);
+        applyFilter();
+    }
+
+    private void fileSheet(final RemoteEntry e) {
+        Ui.Sheet s = new Ui.Sheet(this, e.name, Ui.size(e.size) + (e.mtime > 0 ? "  ·  " + Ui.date(e.mtime) : ""));
+        final List<RemoteEntry> one = Collections.singletonList(e);
+        if (isPdf(e)) s.item(R.drawable.ic_file, "PDF 열기", false, () -> openPdf(e));
+        if (isText(e) || isEpub(e)) s.item(R.drawable.ic_file, isEpub(e) ? "EPUB 읽기" : "텍스트 열기", false, () -> openReader(e));
+        if (!e.dir && !isText(e) && !isEpub(e)) s.item(R.drawable.ic_file, "텍스트 파일로 열기", false, () -> openAsText(e));
+        if (isZip(e)) s.item(R.drawable.ic_download, "압축 풀기", false, () -> confirmUnzip(e));
+        if (Paths.isMedia(e.name)) s.item(R.drawable.ic_play, "앱에서 바로 재생", false, () -> stream(e, true));
+        s.item(R.drawable.ic_link, "다른 앱으로 스트리밍", false, () -> stream(e, false));
+        s.item(R.drawable.ic_share, "공유", false, () -> shareSheet(one));
+        s.item(R.drawable.ic_download, "기기에 저장", false, () -> saveLocal(one));
+        s.divider();
+        s.item(R.drawable.ic_copy, "복사", false, () -> {
+            App.Clip.set(server, one, false);
+            updatePending();
+            Ui.toast(this, "복사했어요. 폴더를 열고 붙여넣기 하세요");
+        });
+        s.item(R.drawable.ic_cut, "잘라내기", false, () -> {
+            App.Clip.set(server, one, true);
+            updatePending();
+            Ui.toast(this, "잘라냈어요. 폴더를 열고 붙여넣기 하세요");
+        });
+        s.item(R.drawable.ic_edit, "이름 변경", false, () -> rename(e));
+        s.item(R.drawable.ic_info, "정보", false, () -> info(e));
+        s.divider();
+        s.item(R.drawable.ic_delete, "삭제", true, () -> deleteEntries(one));
+        s.show();
+    }
+
+    private static boolean isPdf(RemoteEntry e) {
+        return !e.dir && e.name.toLowerCase(Locale.ROOT).endsWith(".pdf");
+    }
+
+    private static boolean isText(RemoteEntry e) {
+        return !e.dir && (e.name.toLowerCase(Locale.ROOT).endsWith(".txt") || Paths.mime(e.name).startsWith("text/"));
+    }
+
+    private static boolean isEpub(RemoteEntry e) {
+        return !e.dir && e.name.toLowerCase(Locale.ROOT).endsWith(".epub");
+    }
+
+    private void openReader(RemoteEntry e) {
+        startActivity(new Intent(this, isEpub(e) ? EpubActivity.class : TextActivity.class).putExtra("id", server.id)
+                .putExtra("path", e.path).putExtra("name", e.name).putExtra("size", e.size));
+    }
+
+    private void openAsText(RemoteEntry e) {
+        startActivity(new Intent(this, TextActivity.class).putExtra("id", server.id)
+                .putExtra("path", e.path).putExtra("name", e.name).putExtra("size", e.size));
+    }
+
+    private static boolean isZip(RemoteEntry e) {
+        return !e.dir && e.name.toLowerCase(Locale.ROOT).endsWith(".zip");
+    }
+
+    private void openPdf(RemoteEntry e) {
+        startActivity(new Intent(this, PdfActivity.class).putExtra("id", server.id)
+                .putExtra("path", e.path).putExtra("name", e.name).putExtra("size", e.size));
+    }
+
+    private void confirmUnzip(final RemoteEntry e) {
+        String base = e.name.substring(0, e.name.length() - 4);
+        LinearLayout box = Ui.card(this);
+        box.setPadding(Ui.dp(20), Ui.dp(18), Ui.dp(20), Ui.dp(14));
+        final android.app.Dialog d = Ui.dialog(this, box, false);
+        box.addView(Ui.text(this, "압축 풀기", 18, Ui.TEXT, true));
+        TextView msg = Ui.text(this, "'" + e.name + "' 의 내용을 현재 폴더의 '" + base
+                + "' 폴더에 풀어요. 같은 이름이 있으면 뒤에 숫자를 붙여요.", 14, Ui.SUB, false);
+        msg.setPadding(0, Ui.dp(8), 0, Ui.dp(16));
+        box.addView(msg);
+        box.addView(Ui.button(this, "압축 풀기", true, v -> {
+            d.dismiss();
+            unzip(e);
+        }), Ui.lp(-1, -2));
+        box.addView(Ui.space(this, 8));
+        box.addView(Ui.button(this, "취소", false, v -> d.dismiss()), Ui.lp(-1, -2));
+        d.show();
+    }
+
+    private static java.util.zip.ZipFile openZip(File f) throws IOException {
+        try {
+            return new java.util.zip.ZipFile(f, java.nio.charset.StandardCharsets.UTF_8);
+        } catch (java.util.zip.ZipException | IllegalArgumentException utf8) {
+            return new java.util.zip.ZipFile(f, java.nio.charset.Charset.forName("EUC-KR"));
+        }
+    }
+
+    private void unzip(final RemoteEntry e) {
+        final String dest = cwd;
+        final long limit = 20L << 30;
+        runTask("압축 풀기", t -> {
+            RemoteClient c = App.connected(this, server);
+            File tmp = CacheFiles.temp(this, "unzip-", ".zip");
+            try {
+                t.count = 1;
+                t.idx = 1;
+                t.current = e.name;
+                t.total = e.size;
+                try (InputStream in = c.open(e.path, 0); OutputStream out = new FileOutputStream(tmp)) {
+                    pump(in, out, t);
+                }
+                try (java.util.zip.ZipFile zip = openZip(tmp)) {
+                    List<java.util.zip.ZipEntry> entries = new ArrayList<>();
+                    long total = 0;
+                    for (java.util.Enumeration<? extends java.util.zip.ZipEntry> en = zip.entries(); en.hasMoreElements();) {
+                        java.util.zip.ZipEntry ze = en.nextElement();
+                        entries.add(ze);
+                        total += Math.max(0, ze.getSize());
+                    }
+                    if (entries.size() > 100000 || total > limit) throw new IOException("압축 파일이 너무 커요");
+                    t.count = entries.size();
+                    t.total = total;
+                    t.done = 0;
+                    String root = unique(c, dest, e.name.substring(0, e.name.length() - 4));
+                    c.mkdir(root);
+                    Set<String> made = new HashSet<>();
+                    made.add(root);
+                    RemoteClient.Progress prog = d -> {
+                        t.done += d;
+                        return !t.cancel;
+                    };
+                    int i = 0;
+                    for (java.util.zip.ZipEntry ze : entries) {
+                        if (t.cancel) throw new RemoteClient.Cancelled();
+                        t.idx = ++i;
+                        List<String> parts = new ArrayList<>();
+                        for (String part : ze.getName().replace('\\', '/').split("/")) {
+                            if (part.isEmpty() || part.equals(".")) continue;
+                            if (part.equals("..") || !Paths.isFileName(part)) throw new IOException("안전하지 않은 경로가 있어요: " + ze.getName());
+                            parts.add(part);
+                        }
+                        if (parts.isEmpty()) continue;
+                        String dir = root;
+                        int folders = ze.isDirectory() ? parts.size() : parts.size() - 1;
+                        for (int k = 0; k < folders; k++) {
+                            dir = Paths.join(dir, parts.get(k));
+                            if (made.add(dir) && !c.exists(dir)) c.mkdir(dir);
+                        }
+                        if (ze.isDirectory()) continue;
+                        String name = parts.get(parts.size() - 1);
+                        t.current = name;
+                        try (InputStream in = zip.getInputStream(ze)) {
+                            c.upload(in, unique(c, dir, name), prog);
+                        }
+                    }
+                }
+                App.ui(() -> Ui.toast(this, "압축을 풀었어요"));
+            } finally {
+                CacheFiles.remove(tmp);
+            }
+        }, true);
+    }
+
+    private void shareSheet(final List<RemoteEntry> items) {
+        if (items.isEmpty()) return;
+        boolean single = items.size() == 1 && !items.get(0).dir;
+        boolean anyDir = false;
+        for (RemoteEntry e : items) anyDir |= e.dir;
+        final boolean hasDir = anyDir;
+        String title = items.size() == 1 ? items.get(0).name : items.size() + "개 항목";
+        Ui.Sheet s = new Ui.Sheet(this, "공유", title);
+        s.item(R.drawable.ic_download, "기기에 저장 (Download/Ferry)", false, () -> saveLocal(items));
+        s.item(R.drawable.ic_share, "다른 앱으로 파일 보내기", false, () -> {
+            if (hasDir) Ui.toast(this, "폴더는 '기기에 저장'을 사용하세요");
+            else sendToApps(items);
+        });
+        if (single) {
+            final RemoteEntry e = items.get(0);
+            s.divider();
+            if (Paths.isMedia(e.name)) s.item(R.drawable.ic_play, "스트리밍 재생 (앱 내)", false, () -> stream(e, true));
+            s.item(R.drawable.ic_link, "다른 앱으로 스트리밍", false, () -> stream(e, false));
+            s.item(R.drawable.ic_copy, "스트리밍 주소 복사", false, () -> copyStreamUrl(e));
+        }
+        s.show();
+    }
+
+    private void info(RemoteEntry e) {
+        LinearLayout box = Ui.card(this);
+        box.setPadding(Ui.dp(20), Ui.dp(22), Ui.dp(20), Ui.dp(18));
+        box.addView(Ui.text(this, e.name, 18, Ui.TEXT, true));
+        box.addView(Ui.space(this, 14));
+        infoRow(box, "경로", e.path);
+        infoRow(box, "종류", e.dir ? "폴더" : Paths.mime(e.name));
+        if (!e.dir) infoRow(box, "크기", Ui.size(e.size) + " (" + e.size + " B)");
+        infoRow(box, "수정일", e.mtime > 0 ? Ui.date(e.mtime) : "-");
+        if (!e.perms.isEmpty()) infoRow(box, "권한", e.perms);
+        android.app.Dialog d = Ui.dialog(this, box, false);
+        d.show();
+    }
+
+    private void infoRow(LinearLayout box, String k, String v) {
+        TextView kt = Ui.text(this, k, 12, Ui.SUB, true);
+        TextView vt = Ui.text(this, v, 14, Ui.TEXT, false);
+        vt.setTextIsSelectable(true);
+        box.addView(kt);
+        box.addView(Ui.space(this, 3));
+        box.addView(vt);
+        box.addView(Ui.space(this, 12));
+    }
+
+    // ------------------------------------------------------------ file ops
+
+    private void newFolder() {
+        final String dir = cwd;
+        if (dir == null) return;
+        Ui.prompt(this, "새 폴더", "", "만들기", name -> App.io(() -> {
+            try {
+                client.mkdir(Paths.child(dir, name));
+                App.ui(() -> load(cwd));
+            } catch (Exception e) {
+                fail("폴더를 만들 수 없어요", e);
+            }
+        }));
+    }
+
+    private void rename(final RemoteEntry e) {
+        Ui.prompt(this, "이름 변경", e.name, "변경", name -> {
+            if (name.equals(e.name)) return;
+            App.io(() -> {
+                try {
+                    String target = Paths.child(Paths.parent(e.path), name);
+                    if (client.exists(target)) throw new IOException("같은 이름이 이미 있어요");
+                    client.rename(e.path, target);
+                    App.ui(() -> load(cwd));
+                } catch (Exception x) {
+                    fail("이름을 바꿀 수 없어요", x);
+                }
+            });
+        });
+    }
+
+    private void deleteEntries(final List<RemoteEntry> items) {
+        if (items.isEmpty()) return;
+        String what = items.size() == 1 ? "'" + items.get(0).name + "'" : items.size() + "개 항목";
+        Ui.confirm(this, "삭제", what + "을(를) 서버에서 영구 삭제할까요?\n되돌릴 수 없어요.", "삭제", true, () ->
+                runTask("삭제", t -> {
+                    t.count = items.size();
+                    int i = 0;
+                    for (RemoteEntry e : items) {
+                        if (t.cancel) throw new RemoteClient.Cancelled();
+                        t.idx = ++i;
+                        t.current = e.name;
+                        client.delete(e);
+                    }
+                }, true));
+    }
+
+    private void copySelection(boolean cut) {
+        List<RemoteEntry> sel = selectedEntries();
+        if (sel.isEmpty()) return;
+        App.Clip.set(server, sel, cut);
+        clearSelection();
+        updatePending();
+        Ui.toast(this, (cut ? "잘라냄 " : "복사함 ") + sel.size() + "개 · 대상 폴더에서 붙여넣기");
+    }
+
+    private void onPendingAction() {
+        if (!pendingUploads.isEmpty()) {
+            if (cwd != null && !checkingUpload) uploadUris(new ArrayList<>(pendingUploads));
+        } else if (App.Clip.has()) paste();
+    }
+
+    private void updatePending() {
+        if (pendingBar == null) return;
+        TextView go = (TextView) pendingBar.findViewWithTag("go");
+        go.setEnabled(!checkingUpload);
+        if (!pendingUploads.isEmpty()) {
+            pendingText.setText(pendingUploads.size() + "개 파일 복사 대기 중");
+            go.setText("여기에 복사");
+            pendingBar.setVisibility(View.VISIBLE);
+        } else if (App.Clip.has()) {
+            String where = App.Clip.server.id.equals(server.id) ? "" : " · " + App.Clip.server.label();
+            pendingText.setText((App.Clip.cut ? "이동 " : "복사 ") + App.Clip.items.size() + "개" + where);
+            go.setText("붙여넣기");
+            pendingBar.setVisibility(View.VISIBLE);
+        } else {
+            pendingBar.setVisibility(View.GONE);
+        }
+    }
+
+    private String unique(RemoteClient c, String dir, String name) throws IOException {
+        String p = Paths.child(dir, name);
+        if (!c.exists(p)) return p;
+        int dot = name.lastIndexOf('.');
+        String base = dot > 0 ? name.substring(0, dot) : name;
+        String ext = dot > 0 ? name.substring(dot) : "";
+        for (int i = 1; i < 1000; i++) {
+            p = Paths.join(dir, base + " (" + i + ")" + ext);
+            if (!c.exists(p)) return p;
+        }
+        throw new IOException("사용 가능한 이름을 찾을 수 없어요");
+    }
+
+    private long sizeOf(RemoteClient c, RemoteEntry e) throws IOException {
+        if (!e.dir || e.link) return e.size;
+        long sum = 0;
+        for (RemoteEntry x : c.list(e.path)) sum += sizeOf(c, x);
+        return sum;
+    }
+
+    private void paste() {
+        final List<RemoteEntry> items = new ArrayList<>(App.Clip.items);
+        final Server src = App.Clip.server;
+        final boolean cut = App.Clip.cut;
+        final int clipRevision = App.Clip.revision;
+        if (src == null || cwd == null || items.isEmpty()) return;
+        final boolean same = src.id.equals(server.id);
+        final String dest = cwd;
+        for (RemoteEntry e : items) {
+            if (same && e.dir && (dest.equals(e.path) || dest.startsWith(e.path + "/"))) {
+                Ui.toast(this, "폴더를 자기 자신 안으로 옮길 수 없어요");
+                return;
+            }
+        }
+        final int request = gen;
+        App.io(() -> {
+            try {
+                RemoteClient dst = App.connected(this, server);
+                Map<String, RemoteEntry> conflicts = new LinkedHashMap<>();
+                for (RemoteEntry e : items) {
+                    if (same && cut && Paths.parent(e.path).equals(dest)) continue;
+                    RemoteEntry existing = dst.stat(Paths.child(dest, e.name));
+                    if (existing != null) conflicts.put(e.name, existing);
+                }
+                App.ui(() -> {
+                    if (isFinishing() || isDestroyed() || gen != request || !dest.equals(cwd)
+                            || clipRevision != App.Clip.revision) return;
+                    if (conflicts.isEmpty()) doPaste(items, src, cut, dest, Collections.emptyMap(), clipRevision);
+                    else confirmPaste(items, src, cut, dest, conflicts, clipRevision);
+                });
+            } catch (IOException e) {
+                fail("붙여넣기 대상을 확인할 수 없어요", e);
+            }
+        });
+    }
+
+    private void confirmPaste(List<RemoteEntry> items, Server src, boolean cut, String dest,
+                              Map<String, RemoteEntry> conflicts, int clipRevision) {
+        LinearLayout box = Ui.card(this);
+        box.setPadding(Ui.dp(20), Ui.dp(18), Ui.dp(20), Ui.dp(14));
+        final android.app.Dialog d = Ui.dialog(this, box, false);
+        box.addView(Ui.text(this, "같은 이름이 있어요", 18, Ui.TEXT, true));
+        String first = conflicts.keySet().iterator().next();
+        String names = conflicts.size() == 1 ? first : first + " 외 " + (conflicts.size() - 1) + "개";
+        TextView msg = Ui.text(this, "'" + names + "' 항목이 이미 있어요. 폴더를 덮어쓰면 폴더 전체가 교체돼요.", 14, Ui.SUB, false);
+        msg.setPadding(0, Ui.dp(8), 0, Ui.dp(16));
+        box.addView(msg);
+        box.addView(Ui.button(this, "이름 뒤에 숫자 붙여서 저장", true, v -> {
+            d.dismiss();
+            doPaste(items, src, cut, dest, Collections.emptyMap(), clipRevision);
+        }), Ui.lp(-1, -2));
+        box.addView(Ui.space(this, 8));
+        box.addView(Ui.button(this, "덮어쓰기", false, v -> {
+            d.dismiss();
+            doPaste(items, src, cut, dest, conflicts, clipRevision);
+        }), Ui.lp(-1, -2));
+        box.addView(Ui.space(this, 8));
+        box.addView(Ui.button(this, "취소", false, v -> d.dismiss()), Ui.lp(-1, -2));
+        d.show();
+    }
+
+    private void doPaste(final List<RemoteEntry> items, final Server src, final boolean cut, final String dest,
+                         final Map<String, RemoteEntry> approved, final int clipRevision) {
+        if (clipRevision != App.Clip.revision || !dest.equals(cwd)) return;
+        final boolean same = src.id.equals(server.id);
+        boolean queued = runTask(cut ? "이동" : "복사", items.get(0).name, t -> {
+            t.historyName = t.name;
+            t.count = items.size();
+            RemoteClient dst = App.connected(this, server);
+            RemoteClient sc = same ? dst : App.connected(this, src);
+            String destCanonical = same ? dst.canonicalDirectory(dest) : dest;
+            boolean rename = cut && same;
+            if (!rename) {
+                t.current = "분석 중…";
+                for (RemoteEntry e : items) t.total += sizeOf(sc, e);
+            }
+            RemoteClient.Progress prog = d -> {
+                t.done += d;
+                return !t.cancel;
+            };
+            int i = 0;
+            for (RemoteEntry e : items) {
+                if (t.cancel) throw new RemoteClient.Cancelled();
+                t.idx = ++i;
+                t.current = e.name;
+                String source = same ? Paths.join(sc.canonicalDirectory(Paths.parent(e.path)), e.name) : e.path;
+                if (rename && Paths.parent(source).equals(destCanonical)) continue;
+                if (same && e.dir && (destCanonical.equals(source) || destCanonical.startsWith(source + "/"))) {
+                    throw new IOException("폴더를 자기 자신 안으로 옮길 수 없어요");
+                }
+                String original = Paths.child(dest, e.name);
+                RemoteEntry replace = approved.get(e.name);
+                String canonicalTarget = Paths.join(destCanonical, e.name);
+                if (same && (source.equals(canonicalTarget) || source.startsWith(canonicalTarget + "/"))) replace = null;
+                String target = replace == null ? unique(dst, dest, e.name) : original;
+                Task.FileBatch batch = t.fileBatch();
+                if (rename) collectMovedFiles(sc, e, Paths.name(target), t, batch);
+                RemoteClient.pasteEntry(sc, e, dst, target, rename, replace, prog, file -> {
+                    t.current = file;
+                    batch.add(file);
+                }, () -> {
+                    if (!cut || rename) t.completeFiles(batch);
+                });
+                if (cut && !rename) {
+                    sc.delete(e);
+                    t.completeFiles(batch);
+                }
+            }
+        }, true);
+        if (queued) {
+            App.Clip.clear();
+            updatePending();
+            App.cancelUi(ticker);
+            ticker.run();
+        }
+    }
+
+    private static void collectMovedFiles(RemoteClient client, RemoteEntry entry, String path,
+                                          Task task, Task.FileBatch batch) throws IOException {
+        if (task.cancel) throw new RemoteClient.Cancelled();
+        if (entry.dir && !entry.link) {
+            for (RemoteEntry child : client.list(entry.path)) {
+                collectMovedFiles(client, child, path + "/" + child.name, task, batch);
+            }
+        } else {
+            task.current = path;
+            batch.add(path);
+        }
+    }
+
+    private void uploadUris(final List<Uri> uris) {
+        final String dest = cwd;
+        final int request = gen;
+        final boolean pending = pendingUploads.equals(uris);
+        checkingUpload = true;
+        updatePending();
+        App.io(() -> {
+            try {
+                RemoteClient c = App.connected(this, server);
+                Map<String, RemoteEntry> conflicts = new LinkedHashMap<>();
+                for (Uri u : uris) {
+                    String name = queryName(u);
+                    RemoteEntry existing = c.stat(Paths.child(dest, name));
+                    if (existing != null && !existing.dir) conflicts.put(name, existing);
+                }
+                App.ui(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    checkingUpload = false;
+                    updatePending();
+                    if (gen != request || !dest.equals(cwd) || (pending && !pendingUploads.equals(uris))) return;
+                    if (conflicts.isEmpty()) doUpload(uris, dest, Collections.emptyMap());
+                    else confirmUpload(uris, dest, conflicts);
+                });
+            } catch (IOException | IllegalArgumentException e) {
+                App.ui(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    checkingUpload = false;
+                    updatePending();
+                    fail("복사할 위치를 확인할 수 없어요", e);
+                });
+            }
+        });
+    }
+
+    private void confirmUpload(List<Uri> uris, String dest, Map<String, RemoteEntry> conflicts) {
+        LinearLayout box = Ui.card(this);
+        box.setPadding(Ui.dp(20), Ui.dp(18), Ui.dp(20), Ui.dp(14));
+        final android.app.Dialog d = Ui.dialog(this, box, false);
+        box.addView(Ui.text(this, "같은 이름이 있어요", 18, Ui.TEXT, true));
+        String first = conflicts.keySet().iterator().next();
+        String names = conflicts.size() == 1 ? first : first + " 외 " + (conflicts.size() - 1) + "개";
+        TextView msg = Ui.text(this, "'" + names + "' 파일이 이미 있어요.", 14, Ui.SUB, false);
+        msg.setPadding(0, Ui.dp(8), 0, Ui.dp(16));
+        box.addView(msg);
+        box.addView(Ui.button(this, "이름 뒤에 숫자 붙여서 저장", true, v -> {
+            d.dismiss();
+            doUpload(uris, dest, Collections.emptyMap());
+        }), Ui.lp(-1, -2));
+        box.addView(Ui.space(this, 8));
+        box.addView(Ui.button(this, "덮어쓰기", false, v -> {
+            d.dismiss();
+            doUpload(uris, dest, conflicts);
+        }), Ui.lp(-1, -2));
+        box.addView(Ui.space(this, 8));
+        box.addView(Ui.button(this, "취소", false, v -> d.dismiss()), Ui.lp(-1, -2));
+        d.show();
+    }
+
+    private void doUpload(final List<Uri> uris, final String dest, final Map<String, RemoteEntry> overwrite) {
+        pendingUploads.removeAll(uris);
+        updatePending();
+        runTask("업로드", t -> {
+            RemoteClient c = App.connected(this, server);
+            t.count = uris.size();
+            for (Uri u : uris) t.total += querySize(u);
+            RemoteClient.Progress prog = d -> {
+                t.done += d;
+                return !t.cancel;
+            };
+            int i = 0;
+            Set<String> replaced = new HashSet<>();
+            for (Uri u : uris) {
+                if (t.cancel) throw new RemoteClient.Cancelled();
+                t.idx = ++i;
+                String name = queryName(u);
+                t.current = name;
+                try (InputStream in = getContentResolver().openInputStream(u)) {
+                    if (in == null) throw new IOException("공유 파일을 열 수 없어요");
+                    RemoteEntry existing = replaced.add(name) ? overwrite.get(name) : null;
+                    String target = existing != null ? Paths.child(dest, name) : unique(c, dest, name);
+                    RemoteClient.uploadEntry(in, c, target, existing, prog);
+                }
+            }
+        }, true);
+    }
+
+    private String queryName(Uri u) {
+        try (Cursor c = getContentResolver().query(u, null, null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                int i = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                if (i >= 0 && c.getString(i) != null) return c.getString(i);
+            }
+        } catch (RuntimeException ignored) {
+            // fall through to last path segment
+        }
+        String s = u.getLastPathSegment();
+        return s == null ? "file" : Paths.name(s);
+    }
+
+    private long querySize(Uri u) {
+        try (Cursor c = getContentResolver().query(u, null, null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                int i = c.getColumnIndex(OpenableColumns.SIZE);
+                if (i >= 0 && !c.isNull(i)) return c.getLong(i);
+            }
+        } catch (RuntimeException ignored) {
+            // unknown size
+        }
+        return 0;
+    }
+
+    @Override
+    protected void onActivityResult(int req, int res, Intent data) {
+        if (req != REQ_UPLOAD || res != RESULT_OK || data == null) return;
+        List<Uri> uris = new ArrayList<>();
+        if (data.getClipData() != null) {
+            for (int i = 0; i < data.getClipData().getItemCount(); i++) uris.add(data.getClipData().getItemAt(i).getUri());
+        } else if (data.getData() != null) {
+            uris.add(data.getData());
+        }
+        if (!uris.isEmpty()) uploadUris(uris);
+    }
+
+    // ------------------------------------------------- share / save / stream
+
+    private void saveLocal(final List<RemoteEntry> items) {
+        final Server profile = server;
+        final android.content.Context app = getApplicationContext();
+        final String root = "Download/Ferry/" + safe(profile.label());
+        final String name = items.size() == 1 ? items.get(0).name : items.size() + "개 항목";
+        runTask("기기에 저장", name, t -> {
+            RemoteEntry first = items.size() == 1 ? items.get(0) : null;
+            if (first != null && !first.dir) t.retryWith(downloadRetry(app, profile, first, root));
+            RemoteClient c = App.connected(app, profile);
+            t.count = items.size();
+            t.current = "분석 중…";
+            for (RemoteEntry e : items) t.total += sizeOf(c, e);
+            int i = 0;
+            for (RemoteEntry e : items) {
+                if (t.cancel) throw new RemoteClient.Cancelled();
+                t.idx = ++i;
+                Body retry = e.dir ? null : downloadRetry(app, profile, e, root);
+                t.retryWith(retry);
+                saveEntry(app, c, e, root, t);
+            }
+            App.ui(() -> Ui.toast(app, "Download/Ferry 폴더에 저장했어요"));
+        }, false);
+    }
+
+    private static Body downloadRetry(android.content.Context app, Server profile, RemoteEntry entry, String root) {
+        return task -> {
+            task.current = entry.name;
+            task.idx = task.count = 1;
+            task.total = entry.size;
+            task.retryWith(downloadRetry(app, profile, entry, root));
+            Server saved = Store.get(app).server(profile.id);
+            if (saved == null) {
+                task.retryWith(null);
+                throw new IOException("서버 목록에서 삭제된 항목이에요");
+            }
+            saveEntry(app, App.connected(app, saved), entry, root, task);
+        };
+    }
+
+    private static String safe(String s) {
+        String r = s.replaceAll("[\\\\/:*?\"<>|]", "_").trim();
+        return r.isEmpty() ? "server" : r;
+    }
+
+    private static void saveEntry(android.content.Context app, RemoteClient c, RemoteEntry e, String rel, Task t) throws IOException {
+        if (t.cancel) throw new RemoteClient.Cancelled();
+        if (e.dir && !e.link) {
+            for (RemoteEntry x : c.list(e.path)) saveEntry(app, c, x, rel + "/" + safe(e.name), t);
+            return;
+        }
+        t.current = e.name;
+        ContentValues v = new ContentValues();
+        v.put(MediaStore.MediaColumns.DISPLAY_NAME, e.name);
+        v.put(MediaStore.MediaColumns.MIME_TYPE, Paths.mime(e.name));
+        v.put(MediaStore.MediaColumns.RELATIVE_PATH, rel);
+        v.put(MediaStore.MediaColumns.IS_PENDING, 1);
+        android.content.ContentResolver resolver = app.getContentResolver();
+        Uri uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+        if (uri == null) throw new IOException("저장 위치를 만들 수 없어요");
+        try {
+            try (InputStream in = c.open(e.path, 0); OutputStream out = resolver.openOutputStream(uri)) {
+                if (out == null) throw new IOException("저장 파일을 열 수 없어요");
+                pump(in, out, t);
+            }
+            if (t.cancel) throw new RemoteClient.Cancelled();
+        } catch (IOException | RuntimeException error) {
+            try {
+                if (resolver.delete(uri, null, null) != 1) throw new IOException("미완료 파일을 지울 수 없어요");
+            } catch (IOException | RuntimeException cleanup) {
+                t.retryWith(null);
+                error.addSuppressed(cleanup);
+            }
+            throw error;
+        }
+        t.retryWith(null);
+        ContentValues done = new ContentValues();
+        done.put(MediaStore.MediaColumns.IS_PENDING, 0);
+        if (resolver.update(uri, done, null, null) != 1) throw new IOException("다운로드 파일의 저장을 확정할 수 없어요");
+    }
+
+    private static void pump(InputStream in, OutputStream out, Task t) throws IOException {
+        byte[] buf = new byte[64 * 1024];
+        int n;
+        while ((n = in.read(buf)) > 0) {
+            if (t.cancel) throw new RemoteClient.Cancelled();
+            out.write(buf, 0, n);
+            t.done += n;
+        }
+    }
+
+    private void sendToApps(final List<RemoteEntry> items) {
+        runTask("공유 준비", t -> {
+            RemoteClient c = App.connected(this, server);
+            File base = ShareProvider.root(this);
+            CacheFiles.clearExpiredShares(base);
+            String id = UUID.randomUUID().toString();
+            File dir = CacheFiles.directory(new File(base, id));
+            boolean complete = false;
+            try {
+                t.count = items.size();
+                for (RemoteEntry e : items) t.total += e.size;
+                final ArrayList<Uri> uris = new ArrayList<>();
+                int i = 0;
+                for (RemoteEntry e : items) {
+                    if (t.cancel) throw new RemoteClient.Cancelled();
+                    t.idx = ++i;
+                    t.current = e.name;
+                    String item = Integer.toString(i);
+                    File slot = new File(dir, item);
+                    java.nio.file.Files.createDirectory(slot.toPath());
+                    try (InputStream in = c.open(e.path, 0); OutputStream out = new FileOutputStream(Paths.child(slot.getPath(), e.name))) {
+                        pump(in, out, t);
+                    }
+                    uris.add(new Uri.Builder().scheme("content").authority(ShareProvider.AUTHORITY)
+                            .appendPath(id).appendPath(item).appendPath(e.name).build());
+                }
+                if (t.cancel) throw new RemoteClient.Cancelled();
+                java.nio.file.Files.setLastModifiedTime(dir.toPath(), java.nio.file.attribute.FileTime.fromMillis(System.currentTimeMillis()));
+                complete = true;
+                App.ui(() -> launchSend(uris, items.size() == 1 ? Paths.mime(items.get(0).name) : "*/*"));
+            } finally {
+                if (complete) CacheFiles.release(dir);
+                else CacheFiles.remove(dir);
+            }
+        }, false);
+    }
+
+    private void launchSend(ArrayList<Uri> uris, String mime) {
+        Intent send = new Intent(uris.size() == 1 ? Intent.ACTION_SEND : Intent.ACTION_SEND_MULTIPLE);
+        send.setType(mime);
+        if (uris.size() == 1) send.putExtra(Intent.EXTRA_STREAM, uris.get(0));
+        else send.putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris);
+        ClipData cd = ClipData.newRawUri("files", uris.get(0));
+        for (int i = 1; i < uris.size(); i++) cd.addItem(new ClipData.Item(uris.get(i)));
+        send.setClipData(cd);
+        send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        startActivity(Intent.createChooser(send, "공유"));
+    }
+
+    private void withStreamUrl(final RemoteEntry e, final UrlCallback cb) {
+        if (Build.VERSION.SDK_INT >= 33 && !notifAsked
+                && checkSelfPermission("android.permission.POST_NOTIFICATIONS") != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            notifAsked = true;
+            requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 7);
+        }
+        Ui.toast(this, "스트리밍 준비 중…");
+        App.io(() -> {
+            try {
+                RemoteClient c = App.connected(this, server);
+                RemoteEntry fresh = c.stat(e.path);
+                if (fresh != null) e.size = fresh.size;
+                final String url = App.STREAMS.register(c, e);
+                App.ui(() -> {
+                    try {
+                        startForegroundService(new Intent(this, KeepAliveService.class));
+                    } catch (RuntimeException ignored) {
+                        // streaming still works while the app is in the foreground
+                    }
+                    cb.on(url);
+                });
+            } catch (Exception x) {
+                fail("스트리밍을 시작할 수 없어요", x);
+            }
+        });
+    }
+
+    private interface UrlCallback {
+        void on(String url);
+    }
+
+    private void stream(final RemoteEntry e, final boolean inApp) {
+        if (inApp) {
+            if (Build.VERSION.SDK_INT >= 33 && !notifAsked
+                    && checkSelfPermission("android.permission.POST_NOTIFICATIONS") != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                notifAsked = true;
+                requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 7);
+            }
+            InAppStream.open(this, server, e.path);
+            return;
+        }
+        withStreamUrl(e, url -> {
+            String mime = Paths.mime(e.name);
+            Intent v = new Intent(Intent.ACTION_VIEW);
+            if (mime.equals("application/octet-stream")) v.setData(Uri.parse(url));
+            else v.setDataAndType(Uri.parse(url), mime);
+            try {
+                startActivity(Intent.createChooser(v, "스트리밍으로 열기"));
+            } catch (RuntimeException x) {
+                Ui.toast(this, "열 수 있는 앱이 없어요");
+            }
+        });
+    }
+
+    private void copyStreamUrl(RemoteEntry e) {
+        withStreamUrl(e, url -> {
+            ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+            ClipData clip = ClipData.newPlainText("stream", url);
+            android.os.PersistableBundle extras = new android.os.PersistableBundle();
+            extras.putBoolean("android.content.extra.IS_SENSITIVE", true);
+            clip.getDescription().setExtras(extras);
+            cm.setPrimaryClip(clip);
+            Ui.toast(this, "주소를 복사했어요 (이 기기 안에서만 열려요)");
+        });
+    }
+
+    // ----------------------------------------------------------------- tasks
+
+    private void fail(String what, Exception e) {
+        final String m = e.getMessage() == null ? e.toString() : e.getMessage();
+        App.ui(() -> Ui.toast(this, what + ": " + m));
+    }
+
+    private final Runnable ticker = new Runnable() {
+        @Override
+        public void run() {
+            if (taskBar == null) return;
+            Task t = Transfers.active();
+            List<Task> waiting = t == null ? Transfers.waiting() : Collections.emptyList();
+            boolean queued = !waiting.isEmpty();
+            if (queued) t = waiting.get(0);
+            displayedTask = t;
+            if (t == null) {
+                taskBar.setVisibility(View.GONE);
+            } else {
+                taskBar.setVisibility(View.VISIBLE);
+                taskTitle.setText(t.heading() + (Transfers.queued() > 1 ? "  (+" + (Transfers.queued() - 1) + ")" : ""));
+                taskSub.setText(queued ? t.detail() + " · 대기 중" : t.detail());
+                int p = t.permille();
+                if (p >= 0) {
+                    taskProgress.setIndeterminate(false);
+                    taskProgress.setProgress(p);
+                } else {
+                    taskProgress.setIndeterminate(true);
+                }
+            }
+            App.uiDelayed(this, 250);
+        }
+    };
+
+    private void runTask(final String title, final Body body, final boolean refresh) {
+        runTask(title, "", body, refresh);
+    }
+
+    private boolean runTask(final String title, final String name, final Body body, final boolean refresh) {
+        if (Build.VERSION.SDK_INT >= 33 && !notifAsked
+                && checkSelfPermission("android.permission.POST_NOTIFICATIONS") != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            notifAsked = true;
+            requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 7);
+        }
+        java.lang.ref.WeakReference<BrowserActivity> owner = new java.lang.ref.WeakReference<>(this);
+        return Transfers.run(this, title, server.label(), name, body, () -> {
+            BrowserActivity browser = owner.get();
+            if (browser == null || browser.isDestroyed()) return;
+            browser.updatePending();
+            if (refresh && browser.cwd != null) browser.load(browser.cwd);
+        });
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        App.cancelUi(ticker);
+        ticker.run();
+    }
+
+    @Override
+    protected void onPause() {
+        stopDrag();
+        App.cancelUi(ticker);
+        super.onPause();
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle state) {
+        super.onSaveInstanceState(state);
+        state.putParcelableArrayList("pendingUploads", new ArrayList<>(pendingUploads));
+        state.putString("folder", cwd);
+        state.putStringArrayList("folderHistory", new ArrayList<>(history));
+        state.putStringArrayList("selection", new ArrayList<>(selected));
+        state.putBoolean("searchOpen", searchField.getVisibility() == View.VISIBLE);
+        state.putString("search", searchField.getText().toString());
+        state.putInt("firstFile", listView.getFirstVisiblePosition());
+        View first = listView.getChildAt(0);
+        if (first != null) state.putInt("firstFileTop", first.getTop() - listView.getPaddingTop());
+    }
+
+    @Override
+    protected void onDestroy() {
+        deepGen++;
+        RemoteClient previous = deepClient;
+        deepClient = null;
+        if (previous != null) App.io(previous::close);
+        App.cancelUi(deepStart);
+        App.cancelUi(ticker);
+        super.onDestroy();
+    }
+}

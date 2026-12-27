@@ -1,0 +1,10 @@
+/build/
+/libs/
+/assets/com/tom_roush/
+*.apk
+*.aab
+*.keystore
+*.jks
+*.p12
+.env
+/local.properties
