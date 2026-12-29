@@ -49,8 +49,12 @@ public class GalleryActivity extends Activity {
     private MediaGestures gestures;
     private boolean sliding, manga, rtl, fullscreen;
     private int split, half;
+    private int enhancement;
+    private volatile int enhancementRequest;
+    private Bitmap enhancementSource, enhanced;
     private LinearLayout bar, controls;
-    private TextView mangaButton, directionButton, splitButton;
+    private TextView mangaButton, directionButton, splitButton, enhancementButton;
+    private static final String[] ENHANCEMENT_LABELS = {"끔", "약하게", "강하게"};
 
     private static final class Preview {
         Bitmap bitmap;
@@ -122,6 +126,8 @@ public class GalleryActivity extends Activity {
                 getSharedPreferences("ferry_reader", MODE_PRIVATE).getBoolean("gallery_manga", false));
         half = state == null ? getIntent().getIntExtra("half", 0) : state.getInt("half");
         rtl = getSharedPreferences("ferry_reader", MODE_PRIVATE).getBoolean("gallery_rtl", false);
+        enhancement = Math.max(0, Math.min(2, getSharedPreferences("ferry_reader", MODE_PRIVATE)
+                .getInt("gallery_enhancement", 0)));
         int savedSplit = state == null ? getIntent().getIntExtra("split", -1) : state.getInt("split", -1);
         split = savedSplit >= 0 && savedSplit <= 2 ? savedSplit
                 : getSharedPreferences("ferry_reader", MODE_PRIVATE).getInt("gallery_split", 0);
@@ -195,6 +201,8 @@ public class GalleryActivity extends Activity {
         bar.addView(splitButton);
         bar.addView(directionButton);
         bar.addView(mangaButton);
+        enhancementButton = Ui.barButton(this, "", "화질 보정", v -> showEnhancementOptions());
+        bar.addView(enhancementButton);
         updateModeButtons();
         bar = AdaptiveLayout.readerBar(bar);
         root.addView(bar);
@@ -280,6 +288,61 @@ public class GalleryActivity extends Activity {
         directionButton.setVisibility(manga ? VISIBLE : GONE);
         splitButton.setText(split == 0 ? "분할 끔" : split == 1 ? "분할 좌→우" : "분할 우→좌");
         splitButton.setVisibility(manga ? VISIBLE : GONE);
+        String label = "화질 보정: " + ENHANCEMENT_LABELS[enhancement];
+        enhancementButton.setText(label);
+        enhancementButton.setContentDescription(label);
+        enhancementButton.setVisibility(manga ? VISIBLE : GONE);
+    }
+
+    private void showEnhancementOptions() {
+        new android.app.AlertDialog.Builder(this).setTitle("화질 보정")
+                .setSingleChoiceItems(ENHANCEMENT_LABELS, enhancement, (dialog, choice) -> {
+                    dialog.dismiss();
+                    if (choice == enhancement) return;
+                    enhancement = choice;
+                    getSharedPreferences("ferry_reader", MODE_PRIVATE).edit()
+                            .putInt("gallery_enhancement", choice).apply();
+                    clearEnhancement();
+                    updateModeButtons();
+                    if (!files.isEmpty()) showPreviewBitmap(preview(index));
+                }).setNegativeButton("닫기", null).show();
+    }
+
+    private void clearEnhancement() {
+        enhancementRequest++;
+        enhancementSource = null;
+        enhanced = null;
+    }
+
+    private void updateEnhancement(Bitmap source) {
+        if (enhancementSource == source) return;
+        clearEnhancement();
+        if (source == null) return;
+        enhancementSource = source;
+        int request = enhancementRequest;
+        int strength = enhancement;
+        previews.execute(() -> {
+            if (closed || request != enhancementRequest) return;
+            Bitmap result;
+            try {
+                result = MangaEnhancement.apply(source, strength, () -> closed || request != enhancementRequest);
+            } catch (RuntimeException | OutOfMemoryError error) {
+                android.util.Log.w("Ferry", "Manga enhancement failed", error);
+                App.ui(() -> {
+                    if (!closed && request == enhancementRequest) Ui.toast(this, "화질 보정을 적용할 수 없어 원본으로 표시해요");
+                });
+                return;
+            }
+            if (result == null) return;
+            App.ui(() -> {
+                if (closed || request != enhancementRequest) {
+                    result.recycle();
+                    return;
+                }
+                enhanced = result;
+                image.show(enhanced, region(index, half));
+            });
+        });
     }
 
     private void updateNavLabels() {
@@ -446,7 +509,7 @@ public class GalleryActivity extends Activity {
                 new PlaybackHistory(this, PlaybackHistory.MANGA).startFolder(server.id, entry.path, index + 1, half, split);
             }
         }
-        image.show(bitmap, region(index, half));
+        showPreviewBitmap(bitmap);
         titleBase = baseTitle();
         title.setText(titleBase);
         updateNav();
@@ -456,6 +519,13 @@ public class GalleryActivity extends Activity {
                 + (result.error == null ? "" : "\n" + result.error)
                 : "불러오는 중…");
         status.setVisibility(bitmap == null ? VISIBLE : GONE);
+    }
+
+    private void showPreviewBitmap(Bitmap bitmap) {
+        Preview loadedPreview = loaded.get(index);
+        updateEnhancement(manga && enhancement != 0 && !MediaPreview.video(files.get(index))
+                && loadedPreview != null ? loadedPreview.bitmap : null);
+        image.show(enhanced == null ? bitmap : enhanced, region(index, half));
     }
 
     private void requestPreview(int position) {
