@@ -1,10 +1,10 @@
 # Ferry
 
-안드로이드용 SFTP·FTP·FTPS·클라우드 파일 관리자입니다. 이 소스 스냅샷은 Ferry 1.29.0에 해당합니다.
+안드로이드용 SFTP·FTP·FTPS·클라우드 파일 관리자입니다. 이 소스 스냅샷은 Ferry 1.29.1에 해당합니다.
 
 ## 텍스트 편집
 
-텍스트 뷰어 상단의 **편집**을 누르면 안드로이드 기본 텍스트 선택·잘라내기·복사·붙여넣기를 사용할 수 있습니다. **저장**은 원래 위치의 파일에 반영하며, 원본 내용이 달라졌다면 저장을 중단합니다. UTF-8·BOM이 있는 UTF-16·한국어 레거시 인코딩을 지원하고, 원본 인코딩과 줄바꿈 형식을 유지합니다. 128KB 초과 파일, 줄바꿈 형식이 혼합된 파일, 인코딩을 확인할 수 없는 파일은 읽기 전용입니다.
+읽기 모드에서 텍스트를 길게 눌러 현재 페이지 또는 텍스트 블록의 내용을 선택하고 복사할 수 있습니다. 상단의 **편집**을 누르면 잘라내기·붙여넣기도 사용할 수 있습니다. **저장**은 원래 위치에 반영하며, 원본이 바뀌었다면 중단합니다. UTF-8·BOM이 있는 UTF-16·한국어 레거시 인코딩과 기존 줄바꿈 형식을 유지합니다. 하나의 편집 화면에서 안정적으로 처리하도록 편집은 최대 2MiB까지 지원합니다. 더 큰 파일, 줄바꿈이 혼합된 파일, 인코딩을 확인할 수 없는 파일은 읽기 전용입니다.
 
 ## 압축하기 및 압축 풀기
 
@@ -30,7 +30,7 @@ keytool -genkeypair -keystore "$HOME/ferry-dev.p12" -storetype PKCS12 \
 
 read -rsp 'Keystore password: ' FERRY_KS_PASS; echo
 export FERRY_KS_PASS
-FERRY_KEYSTORE="$HOME/ferry-dev.p12" VERSION_CODE=55 VERSION_NAME=1.29.0 bash build.sh
+FERRY_KEYSTORE="$HOME/ferry-dev.p12" VERSION_CODE=56 VERSION_NAME=1.29.1 bash build.sh
 unset FERRY_KS_PASS
 ```
 

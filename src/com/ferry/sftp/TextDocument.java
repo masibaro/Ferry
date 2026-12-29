@@ -16,7 +16,7 @@ import java.security.NoSuchAlgorithmException;
 import java.util.Arrays;
 
 final class TextDocument {
-    static final int EDIT_LIMIT = 128 * 1024;
+    static final int EDIT_LIMIT = 2 * 1024 * 1024;
     private final Charset charset;
     private final byte[] bom;
     private final byte[] fingerprint;
@@ -91,7 +91,7 @@ final class TextDocument {
     }
 
     TextDocument save(RemoteClient client, String path, String text) throws IOException {
-        if (text.length() > EDIT_LIMIT) throw new IOException("편집한 내용이 너무 커요 (128KB 이하)");
+        if (text.length() > EDIT_LIMIT) throw new IOException("편집한 내용이 너무 커요 (2MiB 이하)");
         String content = "\n".equals(newline) ? text : text.replace("\n", newline);
         ByteBuffer encoded;
         try {
@@ -99,7 +99,7 @@ final class TextDocument {
         } catch (CharacterCodingException e) {
             throw new IOException("원본 문자 인코딩으로 저장할 수 없는 글자가 있어요 (" + charset.name() + ")", e);
         }
-        if (encoded.remaining() + bom.length > EDIT_LIMIT) throw new IOException("편집한 내용이 너무 커요 (128KB 이하)");
+        if (encoded.remaining() + bom.length > EDIT_LIMIT) throw new IOException("편집한 내용이 너무 커요 (2MiB 이하)");
         byte[] data = Arrays.copyOf(bom, bom.length + encoded.remaining());
         encoded.get(data, bom.length, encoded.remaining());
         RemoteEntry target = client.stat(path);

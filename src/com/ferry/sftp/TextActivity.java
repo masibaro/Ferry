@@ -13,6 +13,7 @@ import android.text.style.BackgroundColorSpan;
 import android.text.style.ForegroundColorSpan;
 import android.view.Gravity;
 import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.AbsListView;
@@ -29,6 +30,8 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
@@ -74,6 +77,8 @@ public class TextActivity extends Activity {
     private TextDocument document;
     private boolean saving, staleDraft;
     private int editOffset;
+    private File savedDraft;
+    private ReaderBrightness readerBrightness;
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -101,6 +106,7 @@ public class TextActivity extends Activity {
         }
         loadBar.begin(fileSize);
         App.io(() -> {
+            String draft = readDraft(state);
             File temp = null;
             try {
                 temp = Fetch.toCache(this, server, path, LIMIT, ".txt", () -> closed, loadBar::update);
@@ -121,8 +127,8 @@ public class TextActivity extends Activity {
                     reading.startReading(server.id, path, percent(offset), "text");
                     showMode(offset);
                     updateTitle();
-                    if (state != null && state.containsKey("editDraft")) {
-                        String draft = state.getString("editDraft", full);
+                    if (draft != null) {
+                        savedDraft = draftFile(state);
                         staleDraft = document == null || !document.matches(state.getByteArray("editFingerprint"));
                         openEditor(draft, state.getInt("editSelectionStart"), state.getInt("editSelectionEnd"), offset);
                     }
@@ -286,7 +292,7 @@ public class TextActivity extends Activity {
             if (full == null) {
                 Ui.toast(this, "파일을 먼저 열어 주세요");
             } else if (document == null) {
-                Ui.toast(this, "128KB 이하의 지원되는 일반 텍스트만 편집할 수 있어요");
+                Ui.toast(this, "2MiB 이하의 지원되는 일반 텍스트만 편집할 수 있어요");
             } else {
                 int offset = currentOffset();
                 openEditor(full, offset, offset, offset);
@@ -307,7 +313,13 @@ public class TextActivity extends Activity {
             @Override public long getItemId(int i) { return i; }
 
             @Override public View getView(int i, View v, ViewGroup parent) {
-                TextView t = v instanceof TextView ? (TextView) v : new TextView(TextActivity.this);
+                TextView t;
+                if (v instanceof TextView) {
+                    t = (TextView) v;
+                } else {
+                    t = new TextView(TextActivity.this);
+                    enableReaderSelection(t);
+                }
                 t.setLayoutParams(new AbsListView.LayoutParams(-1, -2));
                 t.setPadding(Ui.dp(fmt.get(ReaderFormat.SIDE)), i == 0 ? Ui.dp(fmt.get(ReaderFormat.TOP)) : 0, Ui.dp(fmt.get(ReaderFormat.SIDE)),
                         i == starts.length - 1 ? Ui.dp(fmt.get(ReaderFormat.TOP)) : 0);
@@ -346,15 +358,12 @@ public class TextActivity extends Activity {
         pageView.setVisibility(View.GONE);
         body.addView(list, new android.widget.FrameLayout.LayoutParams(-1, -1));
         body.addView(pageView, new android.widget.FrameLayout.LayoutParams(-1, -1));
-        ReaderBrightness brightness = new ReaderBrightness(this, body);
-        list.setOnTouchListener(brightness.wrap((v, e) -> {
+        readerBrightness = new ReaderBrightness(this, body);
+        list.setOnTouchListener(readerBrightness.wrap((v, e) -> {
             taps.onTouchEvent(e);
             return false;
         }));
-        pageView.setOnTouchListener(brightness.wrap((v, e) -> {
-            taps.onTouchEvent(e);
-            return true;
-        }));
+        enableReaderSelection(pageView);
         pageView.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
             if (paged && full != null && (r - l != or - ol || b - t != ob - ot)) {
                 int token = navigation;
@@ -381,6 +390,30 @@ public class TextActivity extends Activity {
         applyTheme();
         list.setVisibility(paged ? View.GONE : View.VISIBLE);
         pageView.setVisibility(paged ? View.VISIBLE : View.GONE);
+    }
+
+    private void enableReaderSelection(TextView text) {
+        text.setTextIsSelectable(true);
+        View.OnTouchListener gestures = readerBrightness.wrap((v, event) -> {
+            taps.onTouchEvent(event);
+            return false;
+        });
+        text.setOnTouchListener(new View.OnTouchListener() {
+            private boolean selectingText;
+
+            @Override public boolean onTouch(View view, MotionEvent event) {
+                if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                    selectingText = text.hasSelection();
+                } else if (!selectingText && text.hasSelection()) {
+                    selectingText = true;
+                    MotionEvent cancel = MotionEvent.obtain(event);
+                    cancel.setAction(MotionEvent.ACTION_CANCEL);
+                    gestures.onTouch(view, cancel);
+                    cancel.recycle();
+                }
+                return !selectingText && gestures.onTouch(view, event);
+            }
+        });
     }
 
     // Same settings for every view that shows text so the paginator measures what is drawn.
@@ -495,6 +528,8 @@ public class TextActivity extends Activity {
         editor = null;
         editorPanel = null;
         staleDraft = false;
+        CacheFiles.remove(savedDraft);
+        savedDraft = null;
         reader.setVisibility(View.VISIBLE);
         showMode(editOffset);
         updateTitle();
@@ -503,10 +538,42 @@ public class TextActivity extends Activity {
     @Override protected void onSaveInstanceState(Bundle state) {
         super.onSaveInstanceState(state);
         if (editor == null) return;
-        state.putString("editDraft", editor.getText().toString());
+        File temp = null;
+        try {
+            temp = CacheFiles.temp(this, "text-draft-", ".txt");
+            Files.write(temp.toPath(), editor.getText().toString().getBytes(StandardCharsets.UTF_8));
+            CacheFiles.remove(savedDraft);
+            savedDraft = temp;
+            state.putString("editDraftFile", temp.getName());
+        } catch (IOException e) {
+            CacheFiles.remove(temp);
+            android.util.Log.w("Ferry", "Could not preserve text draft", e);
+            Ui.toast(this, "편집 초안을 보존하지 못했어요");
+            return;
+        }
         if (document != null && !staleDraft) state.putByteArray("editFingerprint", document.fingerprint());
         state.putInt("editSelectionStart", editor.getSelectionStart());
         state.putInt("editSelectionEnd", editor.getSelectionEnd());
+    }
+
+    private File draftFile(Bundle state) {
+        String name = state == null ? null : state.getString("editDraftFile");
+        return name != null && name.matches("text-draft-[0-9-]+\\.txt") ? new File(getCacheDir(), name) : null;
+    }
+
+    private String readDraft(Bundle state) {
+        File file = draftFile(state);
+        if (file == null) return null;
+        try {
+            if (file.length() > 3L * TextDocument.EDIT_LIMIT) throw new IOException("Draft exceeds size limit");
+            return new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            android.util.Log.w("Ferry", "Could not restore text draft", e);
+            App.ui(() -> {
+                if (!closed) Ui.toast(this, "편집 초안을 복원하지 못했어요");
+            });
+            return null;
+        }
     }
 
     @Override public void onBackPressed() {
@@ -799,6 +866,8 @@ public class TextActivity extends Activity {
 
     @Override protected void onDestroy() {
         closed = true;
+        if (isFinishing()) CacheFiles.remove(savedDraft);
+        else CacheFiles.release(savedDraft);
         super.onDestroy();
     }
 }

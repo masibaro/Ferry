@@ -4,8 +4,14 @@ import static org.junit.Assert.*;
 
 import android.content.ClipboardManager;
 import android.content.Intent;
+import android.os.Bundle;
+import android.os.Parcel;
+import android.text.Selection;
+import android.text.Spannable;
 import android.view.View;
 import android.widget.EditText;
+import android.widget.ListView;
+import android.widget.TextView;
 
 import com.ferry.sftp.net.LocalClient;
 import com.ferry.sftp.net.Server;
@@ -41,6 +47,20 @@ public class TextEditorTest {
             var loaded = TextActivity.class.getDeclaredField("full");
             loaded.setAccessible(true);
             await(() -> loaded.get(activity) != null);
+            var listField = TextActivity.class.getDeclaredField("list");
+            listField.setAccessible(true);
+            ListView list = (ListView) listField.get(activity);
+            TextView row = (TextView) list.getAdapter().getView(0, null, list);
+            assertTrue(row.isTextSelectable());
+            assertTrue(row.isLongClickable());
+            TextView page = (TextView) field(activity, "pageView");
+            assertTrue(page.isTextSelectable());
+            assertTrue(page.isLongClickable());
+            row.requestFocus();
+            Selection.setSelection((Spannable) row.getText(), 0, 5);
+            assertTrue(row.onTextContextMenuItem(android.R.id.copy));
+            ClipboardManager clipboard = activity.getSystemService(ClipboardManager.class);
+            assertEquals("hello", clipboard.getPrimaryClip().getItemAt(0).getText().toString());
             assertTrue(button(activity, "텍스트 편집").performClick());
             var field = TextActivity.class.getDeclaredField("editor");
             field.setAccessible(true);
@@ -48,7 +68,6 @@ public class TextEditorTest {
             assertTrue(editor.requestFocus());
             editor.setSelection(0, 5);
             assertTrue(editor.onTextContextMenuItem(android.R.id.cut));
-            ClipboardManager clipboard = activity.getSystemService(ClipboardManager.class);
             assertEquals("hello", clipboard.getPrimaryClip().getItemAt(0).getText().toString());
             editor.setSelection(editor.length());
             assertTrue(editor.onTextContextMenuItem(android.R.id.paste));
@@ -61,6 +80,52 @@ public class TextEditorTest {
         } finally {
             controller.destroy();
         }
+    }
+
+    @Test public void editsLargeFileAndRestoresDraftWithoutPuttingContentsInBundle() throws Exception {
+        Server local = Store.get(RuntimeEnvironment.getApplication()).server(Server.LOCAL_ID);
+        App.drop(local.id);
+        File root = new File(local.startPath);
+        assertTrue(root.isDirectory() || root.mkdirs());
+        File file = new File(root, "large-editor.txt");
+        String original = "A longer line of plain text.\n".repeat(40_000);
+        assertTrue(original.length() > 1024 * 1024);
+        Files.writeString(file.toPath(), original);
+        Intent intent = new Intent().putExtra("id", local.id).putExtra("path", file.getPath());
+        var before = Robolectric.buildActivity(TextActivity.class, intent).setup();
+        await(() -> field(before.get(), "full") != null);
+        assertTrue(button(before.get(), "텍스트 편집").performClick());
+        EditText editor = (EditText) field(before.get(), "editor");
+        editor.append("END");
+        editor.setSelection(editor.length());
+        Bundle state = new Bundle();
+        before.saveInstanceState(state).pause().stop().destroy();
+        Parcel parcel = Parcel.obtain();
+        try {
+            parcel.writeBundle(state);
+            assertTrue(parcel.dataSize() < 64 * 1024);
+        } finally {
+            parcel.recycle();
+        }
+        var after = Robolectric.buildActivity(TextActivity.class, intent).setup(state);
+        try {
+            await(() -> field(after.get(), "editor") != null);
+            EditText restored = (EditText) field(after.get(), "editor");
+            assertEquals(original + "END", restored.getText().toString());
+            assertEquals(restored.length(), restored.getSelectionStart());
+            assertTrue(button(after.get(), "텍스트 파일 저장").performClick());
+            await(() -> (original + "END").equals(field(after.get(), "full")));
+            assertEquals(original + "END", Files.readString(file.toPath()));
+        } finally {
+            after.get().finish();
+            after.destroy();
+        }
+    }
+
+    private static Object field(TextActivity activity, String name) throws Exception {
+        var member = TextActivity.class.getDeclaredField(name);
+        member.setAccessible(true);
+        return member.get(activity);
     }
 
     @Test public void preservesUtf16BomAndRejectsAnExternallyChangedOriginal() throws Exception {
