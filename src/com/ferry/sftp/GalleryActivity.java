@@ -50,16 +50,10 @@ public class GalleryActivity extends Activity {
     private boolean sliding, manga, rtl, fullscreen;
     private int split, half;
     private int enhancement;
-    private boolean textEnhancement;
-    private boolean ocrEnabled;
-    private MangaOcr ocr;
-    private Bitmap ocrSource;
-    private int ocrRegion;
-    private TextView ocrButton;
     private volatile int enhancementRequest;
     private Bitmap enhancementSource, enhanced;
     private LinearLayout bar, controls;
-    private TextView mangaButton, directionButton, splitButton, enhancementButton, textEnhancementButton;
+    private TextView mangaButton, directionButton, splitButton, enhancementButton;
     private static final String[] ENHANCEMENT_LABELS = {"끔", "약하게", "강하게"};
 
     private static final class Preview {
@@ -70,10 +64,7 @@ public class GalleryActivity extends Activity {
 
     private static final class PreviewView extends View {
         private final Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG);
-        private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.SUBPIXEL_TEXT_FLAG);
-        private final android.graphics.Rect ink = new android.graphics.Rect();
         private final RectF bounds = new RectF();
-        private List<MangaOcrOverlay.Line> ocrLines = java.util.Collections.emptyList();
         private Bitmap bitmap;
         private int region;
         private final android.graphics.Rect source = new android.graphics.Rect();
@@ -87,11 +78,6 @@ public class GalleryActivity extends Activity {
             if (bitmap == next && region == part) return;
             bitmap = next;
             region = part;
-            invalidate();
-        }
-
-        void showOcr(List<MangaOcrOverlay.Line> lines) {
-            ocrLines = lines;
             invalidate();
         }
 
@@ -111,7 +97,6 @@ public class GalleryActivity extends Activity {
             float x = (getWidth() - w) / 2f, y = (getHeight() - h) / 2f;
             bounds.set(x, y, x + w, y + h);
             canvas.drawBitmap(bitmap, source, bounds, paint);
-            MangaOcrOverlay.draw(canvas, bounds, ocrLines, textPaint, ink);
         }
     }
 
@@ -143,9 +128,6 @@ public class GalleryActivity extends Activity {
         rtl = getSharedPreferences("ferry_reader", MODE_PRIVATE).getBoolean("gallery_rtl", false);
         enhancement = Math.max(0, Math.min(2, getSharedPreferences("ferry_reader", MODE_PRIVATE)
                 .getInt("gallery_enhancement", 0)));
-        textEnhancement = getSharedPreferences("ferry_reader", MODE_PRIVATE)
-                .getBoolean("gallery_text_enhancement", false);
-        ocrEnabled = getSharedPreferences("ferry_reader", MODE_PRIVATE).getBoolean("gallery_ocr", false);
         int savedSplit = state == null ? getIntent().getIntExtra("split", -1) : state.getInt("split", -1);
         split = savedSplit >= 0 && savedSplit <= 2 ? savedSplit
                 : getSharedPreferences("ferry_reader", MODE_PRIVATE).getInt("gallery_split", 0);
@@ -221,20 +203,6 @@ public class GalleryActivity extends Activity {
         bar.addView(mangaButton);
         enhancementButton = Ui.barButton(this, "", "화질 보정", v -> showEnhancementOptions());
         bar.addView(enhancementButton);
-        textEnhancementButton = Ui.barButton(this, "", "글자 자동 보정", v -> {
-            textEnhancement = !textEnhancement;
-            getSharedPreferences("ferry_reader", MODE_PRIVATE).edit()
-                    .putBoolean("gallery_text_enhancement", textEnhancement).apply();
-            refreshEnhancement();
-        });
-        bar.addView(textEnhancementButton);
-        ocrButton = Ui.barButton(this, "", "OCR 읽기", v -> {
-            ocrEnabled = !ocrEnabled;
-            getSharedPreferences("ferry_reader", MODE_PRIVATE).edit().putBoolean("gallery_ocr", ocrEnabled).apply();
-            updateModeButtons();
-            updateOcr();
-        });
-        bar.addView(ocrButton);
         updateModeButtons();
         bar = AdaptiveLayout.readerBar(bar);
         root.addView(bar);
@@ -324,14 +292,6 @@ public class GalleryActivity extends Activity {
         enhancementButton.setText(label);
         enhancementButton.setContentDescription(label);
         enhancementButton.setVisibility(manga ? VISIBLE : GONE);
-        String textLevel = textEnhancement ? "켬" : "끔";
-        textEnhancementButton.setText("글자 보정: " + textLevel);
-        textEnhancementButton.setContentDescription("글자 자동 보정: " + textLevel);
-        textEnhancementButton.setVisibility(manga ? VISIBLE : GONE);
-        String ocrLabel = "OCR 읽기: " + (ocrEnabled ? "켬" : "끔");
-        ocrButton.setText(ocrLabel);
-        ocrButton.setContentDescription(ocrLabel);
-        ocrButton.setVisibility(manga ? VISIBLE : GONE);
     }
 
     private void showEnhancementOptions() {
@@ -342,14 +302,10 @@ public class GalleryActivity extends Activity {
                     enhancement = choice;
                     getSharedPreferences("ferry_reader", MODE_PRIVATE).edit()
                             .putInt("gallery_enhancement", choice).apply();
-                    refreshEnhancement();
+                    clearEnhancement();
+                    updateModeButtons();
+                    if (!files.isEmpty()) showPreviewBitmap(preview(index));
                 }).setNegativeButton("닫기", null).show();
-    }
-
-    private void refreshEnhancement() {
-        clearEnhancement();
-        updateModeButtons();
-        if (!files.isEmpty()) showPreviewBitmap(preview(index));
     }
 
     private void clearEnhancement() {
@@ -365,22 +321,11 @@ public class GalleryActivity extends Activity {
         enhancementSource = source;
         int request = enhancementRequest;
         int strength = enhancement;
-        boolean correctText = textEnhancement;
         previews.execute(() -> {
-            java.util.function.BooleanSupplier obsolete = () -> closed || request != enhancementRequest;
-            if (obsolete.getAsBoolean()) return;
+            if (closed || request != enhancementRequest) return;
             Bitmap result;
             try {
-                Bitmap text = correctText ? MangaTextEnhancement.apply(source, obsolete) : null;
-                if (strength == 0) {
-                    result = text;
-                } else {
-                    try {
-                        result = MangaEnhancement.apply(text == null ? source : text, strength, obsolete);
-                    } finally {
-                        if (text != null) text.recycle();
-                    }
-                }
+                result = MangaEnhancement.apply(source, strength, () -> closed || request != enhancementRequest);
             } catch (RuntimeException | OutOfMemoryError error) {
                 android.util.Log.w("Ferry", "Manga enhancement failed", error);
                 App.ui(() -> {
@@ -578,46 +523,9 @@ public class GalleryActivity extends Activity {
 
     private void showPreviewBitmap(Bitmap bitmap) {
         Preview loadedPreview = loaded.get(index);
-        updateEnhancement(manga && (enhancement != 0 || textEnhancement) && !MediaPreview.video(files.get(index))
+        updateEnhancement(manga && enhancement != 0 && !MediaPreview.video(files.get(index))
                 && loadedPreview != null ? loadedPreview.bitmap : null);
         image.show(enhanced == null ? bitmap : enhanced, region(index, half));
-        updateOcr();
-    }
-
-    private boolean hasOcrPage() {
-        return ocrEnabled && manga && !files.isEmpty() && !MediaPreview.video(files.get(index));
-    }
-
-    private void updateOcr() {
-        if (!hasOcrPage()) {
-            image.showOcr(java.util.Collections.emptyList());
-            ocrSource = null;
-            if (ocr != null && (!ocrEnabled || !manga)) {
-                ocr.close();
-                ocr = null;
-            } else if (ocr != null) {
-                ocr.discard();
-            }
-            return;
-        }
-        Preview preview = loaded.get(index);
-        Bitmap source = preview == null ? null : preview.bitmap;
-        int part = region(index, half);
-        if (source == null) {
-            image.showOcr(java.util.Collections.emptyList());
-            if (ocr != null) ocr.discard();
-            ocrSource = null;
-            return;
-        }
-        if (source == ocrSource && part == ocrRegion) return;
-        ocrSource = source;
-        ocrRegion = part;
-        image.showOcr(java.util.Collections.emptyList());
-        if (ocr == null) ocr = new MangaOcr(this, (lines, error) -> {
-            image.showOcr(lines);
-            if (error != null) Ui.toast(this, error);
-        });
-        ocr.read(source, part);
     }
 
     private void requestPreview(int position) {
@@ -667,7 +575,6 @@ public class GalleryActivity extends Activity {
 
     @Override protected void onDestroy() {
         closed = true;
-        if (ocr != null) ocr.close();
         if (isFinishing() && snapshotId != null && snapshotId.equals(getIntent().getStringExtra("snapshot"))) {
             snapshotId = null;
             snapshot = null;

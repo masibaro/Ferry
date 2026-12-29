@@ -19,19 +19,6 @@ export FERRY_KEY_PASS="${FERRY_KEY_PASS:-$FERRY_KS_PASS}"
 [ -f "$AJAR" ] || { echo "Run bash setup-build.sh first" >&2; exit 1; }
 rm -rf $B && mkdir -p $B/classes $B/gen $B/libs-clean
 cp -r assets "$B/assets"
-ocr="$B/assets/manga-ocr"
-notices="$B/assets/third-party/tesseract"
-mkdir -p "$notices"
-for file in tesseract.min.js worker.min.js; do
-  tar -xOzf "$L/tesseract.js-7.0.0.tgz" "package/dist/$file" > "$ocr/$file"
-  tar -xOzf "$L/tesseract.js-7.0.0.tgz" "package/dist/$file.LICENSE.txt" > "$notices/$file.LICENSE.txt"
-done
-tar -xOzf "$L/tesseract.js-7.0.0.tgz" package/LICENSE.md > "$notices/LICENSE-tesseract.js.md"
-tar -xOzf "$L/tesseract.js-core-7.0.0.tgz" package/LICENSE > "$notices/LICENSE-core-and-models"
-tar -xOzf "$L/tesseract.js-core-7.0.0.tgz" package/tesseract-core-lstm.wasm.js > "$ocr/tesseract-core-lstm.wasm.js"
-for lang in kor eng; do
-  tar -xOzf "$L/tesseract-$lang-1.0.0.tgz" "package/4.0.0_best_int/$lang.traineddata.gz" > "$ocr/$lang.traineddata.gz"
-done
 for j in ${ARCHIVE_DEPS//:/ }; do
   notice="$B/assets/third-party/$(basename "$j" .jar)"
   mkdir -p "$notice"
