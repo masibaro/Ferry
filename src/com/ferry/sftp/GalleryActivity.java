@@ -201,7 +201,7 @@ public class GalleryActivity extends Activity {
         bar.addView(splitButton);
         bar.addView(directionButton);
         bar.addView(mangaButton);
-        enhancementButton = Ui.barButton(this, "", "화질 보정", v -> showEnhancementOptions());
+        enhancementButton = Ui.barButton(this, "", "화질 보정", v -> cycleEnhancement());
         bar.addView(enhancementButton);
         updateModeButtons();
         bar = AdaptiveLayout.readerBar(bar);
@@ -294,18 +294,12 @@ public class GalleryActivity extends Activity {
         enhancementButton.setVisibility(manga ? VISIBLE : GONE);
     }
 
-    private void showEnhancementOptions() {
-        new android.app.AlertDialog.Builder(this).setTitle("화질 보정")
-                .setSingleChoiceItems(ENHANCEMENT_LABELS, enhancement, (dialog, choice) -> {
-                    dialog.dismiss();
-                    if (choice == enhancement) return;
-                    enhancement = choice;
-                    getSharedPreferences("ferry_reader", MODE_PRIVATE).edit()
-                            .putInt("gallery_enhancement", choice).apply();
-                    clearEnhancement();
-                    updateModeButtons();
-                    if (!files.isEmpty()) showPreviewBitmap(preview(index));
-                }).setNegativeButton("닫기", null).show();
+    private void cycleEnhancement() {
+        enhancement = (enhancement + 1) % ENHANCEMENT_LABELS.length;
+        getSharedPreferences("ferry_reader", MODE_PRIVATE).edit().putInt("gallery_enhancement", enhancement).apply();
+        clearEnhancement();
+        updateModeButtons();
+        if (!files.isEmpty()) showPreviewBitmap(preview(index));
     }
 
     private void clearEnhancement() {
