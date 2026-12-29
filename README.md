@@ -1,10 +1,10 @@
 # Ferry
 
-안드로이드용 SFTP·FTP·FTPS·클라우드 파일 관리자입니다. 이 소스 스냅샷은 Ferry 1.30.3에 해당합니다.
+안드로이드용 SFTP·FTP·FTPS·클라우드 파일 관리자입니다. 이 소스 스냅샷은 Ferry 1.30.4에 해당합니다.
 
 만화 모드 상단의 **화질 보정**에서 **끔 / 약하게 / 강하게**를 선택할 수 있습니다. 작은 이미지를 최대 2배(긴 변 2,048픽셀 이내) 확대하고 선명도를 보정합니다. 표시만 바뀌며 원본 파일은 수정하지 않습니다.
 
-**글자 보정**을 켜면 페이지가 바뀔 때마다 밝은 배경 위에 줄을 이루는 작은 글자의 대비를 자동으로 높입니다. 희미한 회색 획과 테두리가 열린 말풍선도 보정할 수 있습니다. 그림 전체의 화질 보정과는 별도이며 원본 파일은 바뀌지 않습니다.
+**글자 보정**을 켜면 페이지가 바뀔 때마다 밝은 배경 위의 작은 글자를 줄 단위로 보정합니다. 같은 줄의 희미하거나 끊긴 획도 함께 보정하고, 획 사이의 밝은 틈은 유지합니다. 그림 전체의 화질 보정과는 별도이며 원본 파일은 바뀌지 않습니다.
 
 ## 텍스트 편집
 
@@ -34,7 +34,7 @@ keytool -genkeypair -keystore "$HOME/ferry-dev.p12" -storetype PKCS12 \
 
 read -rsp 'Keystore password: ' FERRY_KS_PASS; echo
 export FERRY_KS_PASS
-FERRY_KEYSTORE="$HOME/ferry-dev.p12" VERSION_CODE=60 VERSION_NAME=1.30.3 bash build.sh
+FERRY_KEYSTORE="$HOME/ferry-dev.p12" VERSION_CODE=61 VERSION_NAME=1.30.4 bash build.sh
 unset FERRY_KS_PASS
 ```
 

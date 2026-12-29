@@ -112,13 +112,45 @@ public class MangaTextEnhancementTest {
             }
         }
         assertTrue(corePixels > 35);
-        assertTrue("Darkening must be visible, not just a one-level difference", contrastGain >= 25 * corePixels);
+        assertTrue("Expected a visible contrast gain, got " + contrastGain / (double) corePixels,
+                contrastGain >= 25 * corePixels);
     }
 
     @Test public void abandonsSupersededPagesDuringScanning() {
         AtomicInteger checks = new AtomicInteger();
         assertNull(MangaTextEnhancement.apply(pageWithBalloon("TEXT"), () -> checks.incrementAndGet() >= 4));
         assertEquals(4, checks.get());
+    }
+
+    @Test public void joinsFaintBrokenStrokesBetweenLettersWithoutFillingTheirCounters() {
+        int paper = 0xfffafafa, gap = 0xfff1f1f1, faint = 0xffe6e6e6;
+        Bitmap page = Bitmap.createBitmap(256, 200, Bitmap.Config.ARGB_8888);
+        page.eraseColor(PANEL);
+        Canvas canvas = new Canvas(page);
+        Paint brush = new Paint();
+        brush.setColor(paper);
+        canvas.drawRect(20, 40, 220, 150, brush);
+        brush.setColor(INK);
+        for (int x : new int[]{60, 70, 90, 100}) {
+            canvas.drawRect(x, 80, x + 6, 87, brush);
+        }
+        brush.setColor(gap);
+        canvas.drawRect(62, 82, 64, 85, brush);
+        page.setPixel(81, 81, faint);
+        page.setPixel(84, 85, faint);
+        page.setPixel(81, 97, faint);
+        page.setPixel(75, 83, 0xffc99150);
+
+        Bitmap result = MangaTextEnhancement.apply(page, () -> false);
+        assertNotNull(result);
+        assertTrue("The disconnected faint strokes should gain contrast",
+                (result.getPixel(81, 81) & 255) <= (faint & 255) - 8);
+        assertEquals(result.getPixel(81, 81), result.getPixel(84, 85));
+        assertEquals(gap, result.getPixel(62, 83));
+        assertEquals(paper, result.getPixel(82, 83));
+        assertEquals(faint, result.getPixel(81, 97));
+        assertEquals(0xffc99150, result.getPixel(75, 83));
+        assertEquals(faint, page.getPixel(81, 81));
     }
 
     @Test public void optionFollowsPageChangesAndCanRestoreTheUnprocessedPreview() throws Exception {

@@ -21,9 +21,13 @@ final class MangaTextEnhancement {
     }
 
     private static boolean ink(int color) {
+        return grayInk(color) && ((color >> 16) & 255) <= 228
+                && ((color >> 8) & 255) <= 228 && (color & 255) <= 228;
+    }
+
+    private static boolean grayInk(int color) {
         int r = (color >> 16) & 255, g = (color >> 8) & 255, b = color & 255;
-        int max = Math.max(r, Math.max(g, b)), min = Math.min(r, Math.min(g, b));
-        return color >>> 24 == 255 && max <= 228 && max - min <= 24;
+        return color >>> 24 == 255 && Math.max(r, Math.max(g, b)) - Math.min(r, Math.min(g, b)) <= 24;
     }
 
     private static boolean paper(int color) {
@@ -83,18 +87,26 @@ final class MangaTextEnhancement {
                 glyphs.add(new Glyph(box, background));
             }
 
-            BitSet corrected = new BitSet();
+            List<Glyph> spans = new ArrayList<>();
             for (Glyph glyph : glyphs) {
                 if (obsolete.getAsBoolean()) return null;
-                Rect box = glyph.box;
-                if (!inTextLine(glyph, glyphs)) continue;
+                addLine(spans, textSpan(glyph, glyphs, false), false);
+                addLine(spans, textSpan(glyph, glyphs, true), true);
+            }
+
+            BitSet corrected = new BitSet();
+            for (Glyph span : spans) {
+                if (obsolete.getAsBoolean()) return null;
+                Rect box = span.box;
                 for (int y = box.top; y < box.bottom; y++) {
                     for (int x = box.left; x < box.right; x++) {
                         int p = y * width + x, color = pixels[p];
-                        if (corrected.get(p) || !ink(color)) continue;
-                        int contrast = glyph.paper - gray(color);
-                        if (contrast < 12 || gray(color) == 0) continue;
-                        int amount = Math.min(80, (contrast - 8) * 2);
+                        if (corrected.get(p) || !grayInk(color)) continue;
+                        int value = gray(color);
+                        int contrast = span.paper - value;
+                        // Keep the near-paper tones that separate strokes, and avoid crushing dark cores.
+                        int amount = Math.min(Math.min(56, value / 3), (contrast - 14) * 2);
+                        if (amount <= 0) continue;
                         pixels[p] = 0xff000000
                                 | (Math.max(0, ((color >> 16) & 255) - amount) << 16)
                                 | (Math.max(0, ((color >> 8) & 255) - amount) << 8)
@@ -110,9 +122,18 @@ final class MangaTextEnhancement {
             return result;
         }
 
+        private void addLine(List<Glyph> spans, Rect box, boolean vertical) {
+            if (box == null) return;
+            int background = localPaper(box, Math.max(2, (vertical ? box.width() : box.height()) / 3));
+            if (background != 0) spans.add(new Glyph(box, background));
+        }
+
         // A local bright surround survives JPEG halos and balloons that open into the gutter.
         private int localPaper(Rect box) {
-            int margin = Math.max(2, Math.max(box.width(), box.height()) / 3);
+            return localPaper(box, Math.max(2, Math.max(box.width(), box.height()) / 3));
+        }
+
+        private int localPaper(Rect box, int margin) {
             int left = box.left - margin, right = box.right + margin;
             int top = box.top - margin, bottom = box.bottom + margin;
             if (left < 0 || right > width || top < 0 || bottom > height) return 0;
@@ -160,22 +181,35 @@ final class MangaTextEnhancement {
         }
     }
 
-    private static boolean inTextLine(Glyph glyph, List<Glyph> glyphs) {
+    private static Rect textSpan(Glyph glyph, List<Glyph> glyphs, boolean vertical) {
         Rect box = glyph.box;
-        int horizontal = 0, vertical = 0;
+        Rect nearest = null, second = null;
+        int firstDistance = Integer.MAX_VALUE, secondDistance = Integer.MAX_VALUE;
         for (Glyph neighbor : glyphs) {
             if (neighbor == glyph || Math.abs(neighbor.paper - glyph.paper) > 16) continue;
             Rect other = neighbor.box;
             int dx = Math.abs(other.centerX() - box.centerX());
             int dy = Math.abs(other.centerY() - box.centerY());
             int w = Math.max(box.width(), other.width()), h = Math.max(box.height(), other.height());
-            if (Math.min(box.height(), other.height()) * 2 >= h
-                    && dy <= Math.max(2, h / 3) && dx >= Math.max(2, w / 2) && dx <= Math.max(12, h * 4)
-                    && ++horizontal == 2) return true;
-            if (Math.min(box.width(), other.width()) * 2 >= w
-                    && dx <= Math.max(2, w / 3) && dy >= Math.max(2, h / 2) && dy <= Math.max(12, w * 4)
-                    && ++vertical == 2) return true;
+            int along = vertical ? dy : dx, across = vertical ? dx : dy;
+            int thickness = vertical ? w : h, advance = vertical ? h : w;
+            int smaller = vertical ? Math.min(box.width(), other.width()) : Math.min(box.height(), other.height());
+            if (2 * smaller < thickness || across > Math.max(2, thickness / 3)
+                    || along < Math.max(2, advance / 2) || along > Math.max(12, thickness * 4)) continue;
+            if (along < firstDistance) {
+                second = nearest;
+                secondDistance = firstDistance;
+                nearest = other;
+                firstDistance = along;
+            } else if (along < secondDistance) {
+                second = other;
+                secondDistance = along;
+            }
         }
-        return false;
+        if (second == null) return null;
+        Rect span = new Rect(box);
+        span.union(nearest);
+        span.union(second);
+        return span;
     }
 }
