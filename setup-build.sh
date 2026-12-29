@@ -5,14 +5,18 @@ mkdir -p libs
 tmp=$(mktemp -d)
 trap 'rm -f "$tmp/artifact" "$tmp/pdfbox.aar"; rmdir "$tmp"' EXIT
 
-fetch() {
+fetch_url() {
     local path=$1 checksum=$2 destination=$3
     if printf '%s  %s\n' "$checksum" "$destination" | sha256sum --check --status; then
         return
     fi
-    curl -fsSL --retry 2 "https://repo.maven.apache.org/maven2/$path" -o "$tmp/artifact"
+    curl -fsSL --retry 2 "$path" -o "$tmp/artifact"
     printf '%s  %s\n' "$checksum" "$tmp/artifact" | sha256sum --check
     mv "$tmp/artifact" "$destination"
+}
+
+fetch() {
+    fetch_url "https://repo.maven.apache.org/maven2/$1" "$2" "$3"
 }
 
 fetch org/robolectric/android-all/14-robolectric-10818077/android-all-14-robolectric-10818077.jar \
@@ -38,3 +42,11 @@ fetch com/tom-roush/pdfbox-android/2.0.27.0/pdfbox-android-2.0.27.0.aar \
 unzip -p "$tmp/pdfbox.aar" classes.jar > libs/pdfbox-android-2.0.27.0.jar
 unzip -oq "$tmp/pdfbox.aar" 'assets/*'
 
+fetch_url https://registry.npmjs.org/tesseract.js/-/tesseract.js-7.0.0.tgz \
+    9a93bf51c3387f945d10a24bf8b3a4bf2e45c7c7161b8242aafbaf9d3c4b606a libs/tesseract.js-7.0.0.tgz
+fetch_url https://registry.npmjs.org/tesseract.js-core/-/tesseract.js-core-7.0.0.tgz \
+    ba584355515eaff877552022853c0e71f2cb70466e759d1d6940484929718ee0 libs/tesseract.js-core-7.0.0.tgz
+fetch_url https://registry.npmjs.org/@tesseract.js-data/kor/-/kor-1.0.0.tgz \
+    406e73a4438bd304e6219d28ed6805388a6f504c41f73daed412311055440317 libs/tesseract-kor-1.0.0.tgz
+fetch_url https://registry.npmjs.org/@tesseract.js-data/eng/-/eng-1.0.0.tgz \
+    c9bddf2e2f0a214ac7918f3f4a3caf45e09ce8674fe26662ae7787ac8927f7bb libs/tesseract-eng-1.0.0.tgz

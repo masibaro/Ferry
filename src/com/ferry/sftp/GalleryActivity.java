@@ -51,6 +51,12 @@ public class GalleryActivity extends Activity {
     private int split, half;
     private int enhancement;
     private boolean textEnhancement;
+    private boolean ocrEnabled;
+    private MangaOcr ocr;
+    private Bitmap ocrSource;
+    private int ocrRegion;
+    private android.widget.ScrollView ocrPanel;
+    private TextView ocrButton, ocrText;
     private volatile int enhancementRequest;
     private Bitmap enhancementSource, enhanced;
     private LinearLayout bar, controls;
@@ -131,6 +137,7 @@ public class GalleryActivity extends Activity {
                 .getInt("gallery_enhancement", 0)));
         textEnhancement = getSharedPreferences("ferry_reader", MODE_PRIVATE)
                 .getBoolean("gallery_text_enhancement", false);
+        ocrEnabled = getSharedPreferences("ferry_reader", MODE_PRIVATE).getBoolean("gallery_ocr", false);
         int savedSplit = state == null ? getIntent().getIntExtra("split", -1) : state.getInt("split", -1);
         split = savedSplit >= 0 && savedSplit <= 2 ? savedSplit
                 : getSharedPreferences("ferry_reader", MODE_PRIVATE).getInt("gallery_split", 0);
@@ -213,6 +220,13 @@ public class GalleryActivity extends Activity {
             refreshEnhancement();
         });
         bar.addView(textEnhancementButton);
+        ocrButton = Ui.barButton(this, "", "OCR 읽기", v -> {
+            ocrEnabled = !ocrEnabled;
+            getSharedPreferences("ferry_reader", MODE_PRIVATE).edit().putBoolean("gallery_ocr", ocrEnabled).apply();
+            updateModeButtons();
+            updateOcr();
+        });
+        bar.addView(ocrButton);
         updateModeButtons();
         bar = AdaptiveLayout.readerBar(bar);
         root.addView(bar);
@@ -282,6 +296,15 @@ public class GalleryActivity extends Activity {
         controls.addView(next);
         updateNavLabels();
         root.addView(controls);
+        ocrPanel = new android.widget.ScrollView(this);
+        ocrPanel.setBackgroundColor(0xFF202020);
+        ocrText = Ui.text(this, "", 20, Color.WHITE, false);
+        ocrText.setPadding(Ui.dp(16), Ui.dp(10), Ui.dp(16), Ui.dp(12));
+        ocrText.setTextIsSelectable(true);
+        ocrText.setAccessibilityLiveRegion(ACCESSIBILITY_LIVE_REGION_POLITE);
+        ocrPanel.addView(ocrText, new FrameLayout.LayoutParams(-1, -2));
+        ocrPanel.setVisibility(GONE);
+        root.addView(ocrPanel, new LinearLayout.LayoutParams(-1, Ui.dp(132)));
         setContentView(root);
     }
 
@@ -306,6 +329,10 @@ public class GalleryActivity extends Activity {
         textEnhancementButton.setText("글자 보정: " + textLevel);
         textEnhancementButton.setContentDescription("글자 자동 보정: " + textLevel);
         textEnhancementButton.setVisibility(manga ? VISIBLE : GONE);
+        String ocrLabel = "OCR 읽기: " + (ocrEnabled ? "켬" : "끔");
+        ocrButton.setText(ocrLabel);
+        ocrButton.setContentDescription(ocrLabel);
+        ocrButton.setVisibility(manga ? VISIBLE : GONE);
     }
 
     private void showEnhancementOptions() {
@@ -449,6 +476,7 @@ public class GalleryActivity extends Activity {
         fullscreen = on;
         bar.setVisibility(on ? GONE : VISIBLE);
         controls.setVisibility(on ? GONE : VISIBLE);
+        updateOcrVisibility();
         Immersive.set(this, on);
     }
 
@@ -555,6 +583,46 @@ public class GalleryActivity extends Activity {
         updateEnhancement(manga && (enhancement != 0 || textEnhancement) && !MediaPreview.video(files.get(index))
                 && loadedPreview != null ? loadedPreview.bitmap : null);
         image.show(enhanced == null ? bitmap : enhanced, region(index, half));
+        updateOcr();
+    }
+
+    private boolean hasOcrPage() {
+        return ocrEnabled && manga && !files.isEmpty() && !MediaPreview.video(files.get(index));
+    }
+
+    private void updateOcrVisibility() {
+        ocrPanel.setVisibility(!fullscreen && hasOcrPage() ? VISIBLE : GONE);
+    }
+
+    private void updateOcr() {
+        updateOcrVisibility();
+        if (!hasOcrPage()) {
+            ocrSource = null;
+            if (ocr != null && (!ocrEnabled || !manga)) {
+                ocr.close();
+                ocr = null;
+            } else if (ocr != null) {
+                ocr.discard();
+            }
+            return;
+        }
+        Preview preview = loaded.get(index);
+        Bitmap source = preview == null ? null : preview.bitmap;
+        int part = region(index, half);
+        if (source == null) {
+            if (ocr != null) ocr.discard();
+            ocrSource = null;
+            ocrText.setText(preview != null && preview.failed ? "이미지를 읽을 수 없어 OCR을 실행하지 못했어요."
+                    : "OCR: 이미지 불러오는 중…");
+            return;
+        }
+        if (source == ocrSource && part == ocrRegion) return;
+        ocrSource = source;
+        ocrRegion = part;
+        ocrPanel.scrollTo(0, 0);
+        ocrText.setText("글자 인식 중…");
+        if (ocr == null) ocr = new MangaOcr(this, ocrText::setText);
+        ocr.read(source, part);
     }
 
     private void requestPreview(int position) {
@@ -604,6 +672,7 @@ public class GalleryActivity extends Activity {
 
     @Override protected void onDestroy() {
         closed = true;
+        if (ocr != null) ocr.close();
         if (isFinishing() && snapshotId != null && snapshotId.equals(getIntent().getStringExtra("snapshot"))) {
             snapshotId = null;
             snapshot = null;
