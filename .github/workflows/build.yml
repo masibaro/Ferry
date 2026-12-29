@@ -70,7 +70,7 @@ jobs:
           export JAVA17="$JAVA_HOME/bin"
           export FERRY_KEY_ALIAS="${FERRY_KEY_ALIAS:-ferry}"
           export VERSION_CODE="$((52 + GITHUB_RUN_NUMBER))"
-          export VERSION_NAME="1.30.4"
+          export VERSION_NAME="1.31.0"
           bash build.sh
 
       - name: Upload APK
