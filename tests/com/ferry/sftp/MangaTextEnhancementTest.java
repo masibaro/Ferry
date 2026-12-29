@@ -4,6 +4,7 @@ import static org.junit.Assert.*;
 
 import android.content.Intent;
 import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
@@ -13,6 +14,7 @@ import android.view.View;
 
 import com.ferry.sftp.net.Server;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.lang.reflect.Field;
@@ -59,12 +61,58 @@ public class MangaTextEnhancementTest {
         assertEquals(PANEL, page.getPixel(0, 0));
     }
 
-    @Test public void leavesOpenBackgroundAndIsolatedMarksUntouched() {
-        Bitmap open = Bitmap.createBitmap(256, 200, Bitmap.Config.ARGB_8888);
-        open.eraseColor(Color.WHITE);
-        new Canvas(open).drawText("TEXT", 85, 88, textPaint());
-        assertNull(MangaTextEnhancement.apply(open, () -> false));
+    @Test public void leavesIsolatedMarksAndArtworkWithoutPaleSurroundUntouched() {
+        Bitmap artwork = Bitmap.createBitmap(256, 200, Bitmap.Config.ARGB_8888);
+        artwork.eraseColor(PANEL);
+        new Canvas(artwork).drawText("TEXT", 85, 88, textPaint());
+        assertNull(MangaTextEnhancement.apply(artwork, () -> false));
         assertNull(MangaTextEnhancement.apply(pageWithBalloon("T"), () -> false));
+    }
+
+    @Test public void boostsTinyFadedJpegStrokesInAnOpenBalloonWithoutDarkeningThePanel() {
+        Bitmap spread = Bitmap.createBitmap(900, 650, Bitmap.Config.ARGB_8888);
+        spread.eraseColor(PANEL);
+        Canvas canvas = new Canvas(spread);
+        Paint brush = new Paint();
+        brush.setColor(0xfff7f5f2);
+        canvas.drawRect(20, 33, 146, 174, brush);
+        canvas.drawRect(88, 0, 130, 40, brush);
+        brush.setColor(0xffcecece);
+        for (int line = 0; line < 2; line++) {
+            for (int glyph = 0; glyph < 6; glyph++) {
+                int x = 70 + glyph * 8, y = 81 + line * 10;
+                canvas.drawRect(x, y, x + 1, y + 4, brush);
+                canvas.drawRect(x + 1, y + 3, x + 4, y + 4, brush);
+                canvas.drawRect(x + 5, y, x + 6, y + 2, brush);
+            }
+        }
+        brush.setColor(0xffad632c);
+        canvas.drawCircle(190, 130, 36, brush);
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        assertTrue(spread.compress(Bitmap.CompressFormat.JPEG, 56, bytes));
+        byte[] jpeg = bytes.toByteArray();
+        Bitmap preview = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.length);
+        Bitmap result = MangaTextEnhancement.apply(preview, () -> false);
+        assertNotNull("Tiny discontinuous JPEG strokes should still be detected", result);
+
+        int contrastGain = 0;
+        int corePixels = 0;
+        for (int y = 0; y < preview.getHeight(); y++) {
+            for (int x = 0; x < preview.getWidth(); x++) {
+                int before = preview.getPixel(x, y) & 255;
+                int after = result.getPixel(x, y) & 255;
+                if (x >= 69 && x <= 116 && y >= 80 && y <= 96) {
+                    if (before <= 220) {
+                        contrastGain += before - after;
+                        corePixels++;
+                    }
+                } else {
+                    assertEquals(preview.getPixel(x, y), result.getPixel(x, y));
+                }
+            }
+        }
+        assertTrue(corePixels > 35);
+        assertTrue("Darkening must be visible, not just a one-level difference", contrastGain >= 25 * corePixels);
     }
 
     @Test public void abandonsSupersededPagesDuringScanning() {
