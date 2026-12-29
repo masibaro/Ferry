@@ -1450,27 +1450,87 @@ public class BrowserActivity extends Activity {
     }
 
     private void confirmUnzip(final RemoteEntry e) {
-        String base = ArchiveFiles.folderName(e.name);
-        LinearLayout box = Ui.card(this);
-        box.setPadding(Ui.dp(20), Ui.dp(18), Ui.dp(20), Ui.dp(14));
-        final android.app.Dialog d = Ui.dialog(this, box, false);
-        box.addView(Ui.text(this, "압축 풀기", 18, Ui.TEXT, true));
-        TextView msg = Ui.text(this, "'" + e.name + "' 의 내용을 현재 폴더의 '" + base
-                + "' 폴더에 풀어요. 같은 이름이 있으면 뒤에 숫자를 붙여요.", 14, Ui.SUB, false);
-        msg.setPadding(0, Ui.dp(8), 0, Ui.dp(16));
-        box.addView(msg);
-        box.addView(Ui.button(this, "압축 풀기", true, v -> {
-            d.dismiss();
-            unzip(e);
-        }), Ui.lp(-1, -2));
-        box.addView(Ui.space(this, 8));
-        box.addView(Ui.button(this, "취소", false, v -> d.dismiss()), Ui.lp(-1, -2));
-        d.show();
+        if (cwd != null) unzipOptions(e, cwd);
     }
 
-    private void unzip(final RemoteEntry e) {
-        final String dest = cwd;
+    private void unzipOptions(RemoteEntry entry, String destination) {
+        new Ui.Sheet(this, "압축 풀기", destination)
+                .item(R.drawable.ic_new_folder, "새 폴더에 풀기", false, () ->
+                        Ui.prompt(this, "새 폴더 이름", ArchiveFiles.folderName(entry.name), "압축 풀기", name -> {
+                            if (!Paths.isFileName(name) || name.indexOf('\\') >= 0) {
+                                Ui.toast(this, "사용할 수 없는 폴더 이름이에요");
+                                return;
+                            }
+                            unzip(entry, destination, name);
+                        }))
+                .item(R.drawable.ic_download, "이 폴더에 바로 풀기", false, () ->
+                        Ui.confirm(this, "이 폴더에 바로 풀기",
+                                destination + "\n같은 이름에는 번호를 붙이고, 기존 폴더와 합치지 않아요.",
+                                "압축 풀기", false, () -> unzip(entry, destination, null)))
+                .item(R.drawable.ic_folder, "다른 폴더 선택", false, () -> new UnzipFolderPicker(entry).show(destination))
+                .show();
+    }
+
+    private final class UnzipFolderPicker {
+        final RemoteEntry entry;
+        final List<RemoteEntry> folders = new ArrayList<>();
+        final android.widget.ArrayAdapter<String> labels = new android.widget.ArrayAdapter<>(BrowserActivity.this,
+                android.R.layout.simple_list_item_1);
+        android.app.AlertDialog dialog;
+        String path;
+        int request;
+
+        UnzipFolderPicker(RemoteEntry entry) { this.entry = entry; }
+
+        void show(String destination) {
+            dialog = new android.app.AlertDialog.Builder(BrowserActivity.this)
+                    .setAdapter(labels, (d, index) -> {})
+                    .setNegativeButton("취소", null)
+                    .setNeutralButton("상위 폴더", null)
+                    .setPositiveButton("이 폴더 선택", (d, which) -> unzipOptions(entry, path))
+                    .create();
+            dialog.show();
+            dialog.getListView().setOnItemClickListener((parent, view, position, id) -> loadFolder(folders.get(position).path));
+            dialog.getButton(android.app.AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v -> loadFolder(Paths.parent(path)));
+            loadFolder(destination);
+        }
+
+        private void loadFolder(String destination) {
+            int token = ++request;
+            path = destination;
+            dialog.setTitle(path + " · 불러오는 중…");
+            folders.clear();
+            labels.clear();
+            dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setEnabled(false);
+            boolean up = !Paths.parent(path).equals(path) && (!server.isLocal() || !path.equals(server.startPath));
+            dialog.getButton(android.app.AlertDialog.BUTTON_NEUTRAL).setEnabled(up);
+            App.io(() -> {
+                try {
+                    List<RemoteEntry> listed = App.connected(BrowserActivity.this, server).list(destination);
+                    App.ui(() -> {
+                        if (!dialog.isShowing() || isDestroyed() || token != request) return;
+                        dialog.setTitle(path);
+                        folders.clear();
+                        labels.clear();
+                        for (RemoteEntry item : listed) if (item.dir && !item.link) folders.add(item);
+                        folders.sort((a, b) -> a.name.compareToIgnoreCase(b.name));
+                        for (RemoteEntry folder : folders) labels.add(folder.name);
+                        dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setEnabled(true);
+                    });
+                } catch (IOException | SecurityException error) {
+                    App.ui(() -> {
+                        if (!dialog.isShowing() || isDestroyed() || token != request) return;
+                        dialog.setTitle(path);
+                        Ui.toast(BrowserActivity.this, "폴더를 열 수 없어요: " + error.getMessage());
+                    });
+                }
+            });
+        }
+    }
+
+    private void unzip(final RemoteEntry e, String dest, String folder) {
         runTask("압축 풀기", e.name, t -> {
+            t.historyName = e.name;
             if (e.size > ArchiveFiles.BYTE_LIMIT) throw new IOException("압축 파일이 너무 커요");
             RemoteClient c = App.connected(this, server);
             File tmp = CacheFiles.temp(this, "archive-", ".tmp");
@@ -1488,12 +1548,11 @@ public class BrowserActivity extends Activity {
                 }
                 t.total = 0;
                 t.done = 0;
-                String target = unique(c, dest, ArchiveFiles.folderName(e.name));
                 RemoteClient.Progress prog = d -> {
                     t.done += d;
                     return !t.cancel;
                 };
-                RemoteClient.publishDirectory(c, target, prog, root -> {
+                RemoteClient.Stage extract = root -> {
                     Set<String> made = new HashSet<>();
                     made.add(root);
                     ArchiveFiles.read(tmp, e.name, prog, (parts, directory, data) -> {
@@ -1509,7 +1568,18 @@ public class BrowserActivity extends Activity {
                         }
                         if (!directory) c.upload(data, unique(c, dir, parts.get(parts.size() - 1)), prog);
                     });
-                });
+                };
+                if (folder != null) {
+                    RemoteClient.publishDirectory(c, unique(c, dest, folder), prog, extract);
+                } else {
+                    RemoteClient.withTemporaryDirectory(c, dest, root -> {
+                        extract.write(root);
+                        for (RemoteEntry item : c.list(root)) {
+                            if (!prog.update(0)) throw new RemoteClient.Cancelled();
+                            RemoteClient.pasteEntry(c, item, c, unique(c, dest, item.name), true, null, prog);
+                        }
+                    });
+                }
                 App.ui(() -> Ui.toast(this, "압축을 풀었어요"));
             } finally {
                 CacheFiles.remove(tmp);

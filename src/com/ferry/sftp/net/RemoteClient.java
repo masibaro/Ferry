@@ -117,6 +117,27 @@ public abstract class RemoteClient implements Closeable {
         }, () -> {});
     }
 
+    public static void withTemporaryDirectory(RemoteClient client, String parent, Stage work) throws IOException {
+        String path = temporaryPath(client, parent);
+        client.mkdir(path);
+        try {
+            work.write(path);
+        } catch (IOException | RuntimeException error) {
+            try {
+                removeTemporaryDirectory(client, path);
+            } catch (IOException | RuntimeException cleanup) {
+                error.addSuppressed(cleanup);
+            }
+            throw error;
+        }
+        removeTemporaryDirectory(client, path);
+    }
+
+    private static void removeTemporaryDirectory(RemoteClient client, String path) throws IOException {
+        RemoteEntry directory = client.stat(path);
+        if (directory != null) client.delete(directory);
+    }
+
     public interface Stage {
         void write(String path) throws IOException;
     }

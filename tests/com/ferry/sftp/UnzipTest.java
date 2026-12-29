@@ -34,23 +34,73 @@ public class UnzipTest {
     zip(new File(root, "evil.zip"), "first.txt", "valid", "../escape.txt", "x");
     BrowserActivity a = Robolectric.buildActivity(BrowserActivity.class, new Intent().putExtra("id","local")).setup().get();
     wait(30);
-    Method m = BrowserActivity.class.getDeclaredMethod("unzip", RemoteEntry.class); m.setAccessible(true);
-    m.invoke(a, new RemoteEntry("pack.zip", new File(root, "pack.zip").getPath(), false));
+    Method m = BrowserActivity.class.getDeclaredMethod("unzip", RemoteEntry.class, String.class, String.class);
+    m.setAccessible(true);
+    RemoteEntry pack = new RemoteEntry("pack.zip", new File(root, "pack.zip").getPath(), false);
+    m.invoke(a, pack, root.getPath(), "pack");
     org.robolectric.shadows.ShadowLooper.idleMainLooper();
     org.robolectric.android.controller.ServiceController<TransferService> service =
         Robolectric.buildService(TransferService.class).create().startCommand(0, 1);
     wait(50);
     assertEquals("hello", new String(java.nio.file.Files.readAllBytes(new File(root, "pack/dir/a.txt").toPath())));
     assertEquals("world", new String(java.nio.file.Files.readAllBytes(new File(root, "pack/b.txt").toPath())));
-    m.invoke(a, new RemoteEntry("pack.zip", new File(root, "pack.zip").getPath(), false));
+    m.invoke(a, pack, root.getPath(), "pack");
     wait(50);
     assertTrue(new File(root, "pack (1)/b.txt").exists());
-    m.invoke(a, new RemoteEntry("evil.zip", new File(root, "evil.zip").getPath(), false));
+    File other = new File(root, "other");
+    File existing = new File(other, "dir/a.txt");
+    assertTrue(existing.getParentFile().mkdirs());
+    Files.writeString(existing.toPath(), "keep");
+    Method options = BrowserActivity.class.getDeclaredMethod("confirmUnzip", RemoteEntry.class);
+    options.setAccessible(true);
+    options.invoke(a, pack);
+    clickSheetItem("다른 폴더 선택");
+    android.app.AlertDialog picker = (android.app.AlertDialog) org.robolectric.shadows.ShadowDialog.getLatestDialog();
+    int otherIndex = folderIndex(picker, "other");
+    for (int i = 0; i < 50 && otherIndex < 0; i++) {
+      wait(1);
+      otherIndex = folderIndex(picker, "other");
+    }
+    assertTrue(otherIndex >= 0);
+    android.widget.ListView folders = picker.getListView();
+    assertTrue(folders.performItemClick(folders.getAdapter().getView(otherIndex, null, folders), otherIndex, otherIndex));
+    android.widget.Button choose = picker.getButton(android.app.AlertDialog.BUTTON_POSITIVE);
+    for (int i = 0; i < 50 && !choose.isEnabled(); i++) wait(1);
+    assertTrue(choose.isEnabled());
+    assertTrue(choose.performClick());
+    org.robolectric.shadows.ShadowLooper.idleMainLooper();
+    clickSheetItem("이 폴더에 바로 풀기");
+    android.view.View confirm = org.robolectric.shadows.ShadowDialog.getLatestDialog().getWindow().getDecorView();
+    ArrayList<android.view.View> buttons = new ArrayList<>();
+    confirm.findViewsWithText(buttons, "압축 풀기", android.view.View.FIND_VIEWS_WITH_TEXT);
+    assertEquals(1, buttons.size());
+    assertTrue(buttons.get(0).performClick());
+    for (int i = 0; i < 50 && Transfers.queued() > 0; i++) wait(1);
+    assertEquals("hello", Files.readString(new File(other, "dir (1)/a.txt").toPath()));
+    assertEquals("world", Files.readString(new File(other, "b.txt").toPath()));
+    assertEquals("keep", Files.readString(existing.toPath()));
+    assertFalse(new File(other, "pack").exists());
+    m.invoke(a, new RemoteEntry("evil.zip", new File(root, "evil.zip").getPath(), false), other.getPath(), null);
     wait(50);
     assertFalse(new File(root.getParentFile(), "escape.txt").exists());
-    assertFalse(new File(root, "evil").exists());
-    assertEquals(0, root.list((dir, name) -> name.startsWith("Ferry-transfer-")).length);
+    assertFalse(new File(other, "first.txt").exists());
+    assertFalse(new File(other, "escape.txt").exists());
+    assertEquals(0, other.list((dir, name) -> name.startsWith("Ferry-transfer-")).length);
     service.destroy();
+  }
+
+  private static void clickSheetItem(String text) {
+    android.view.View sheet = org.robolectric.shadows.ShadowDialog.getLatestDialog().getWindow().getDecorView();
+    ArrayList<android.view.View> matches = new ArrayList<>();
+    sheet.findViewsWithText(matches, text, android.view.View.FIND_VIEWS_WITH_TEXT);
+    assertEquals(1, matches.size());
+    assertTrue(((android.view.View) matches.get(0).getParent()).performClick());
+  }
+
+  private static int folderIndex(android.app.AlertDialog picker, String name) {
+    android.widget.ListAdapter adapter = picker.getListView().getAdapter();
+    for (int i = 0; i < adapter.getCount(); i++) if (name.equals(adapter.getItem(i))) return i;
+    return -1;
   }
 
   @Test public void selectionMenuCreatesZipWithoutOverwritingExistingArchive() throws Exception {

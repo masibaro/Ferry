@@ -1,6 +1,6 @@
 # Ferry
 
-안드로이드용 SFTP·FTP·FTPS·클라우드 파일 관리자입니다. 이 소스 스냅샷은 Ferry 1.29.1에 해당합니다.
+안드로이드용 SFTP·FTP·FTPS·클라우드 파일 관리자입니다. 이 소스 스냅샷은 Ferry 1.30.0에 해당합니다.
 
 ## 텍스트 편집
 
@@ -10,7 +10,7 @@
 
 파일이나 폴더를 선택한 뒤 선택 메뉴에서 **ZIP으로 압축하기**를 누르면 현재 폴더에 ZIP이 만들어집니다. 원본은 그대로 두고 같은 이름이 있으면 숫자를 붙입니다. 링크는 압축하지 않습니다.
 
-로컬 또는 서버 파일의 메뉴에서 **압축 풀기**를 선택하세요. ZIP, 7z, TAR, TAR.GZ/TGZ, TAR.BZ2/TBZ2/TBZ, TAR.XZ/TXZ, 단독 GZ·BZ2·XZ를 지원합니다. 현재 폴더에 새 폴더로 풀며 기존 파일은 덮어쓰지 않습니다. 암호로 보호된 압축 파일, 분할 압축, RAR는 지원하지 않습니다. TAR·7z의 링크와 특수 항목은 지원하지 않으며, ZIP 항목은 일반 파일이나 폴더로만 추출합니다.
+로컬 또는 서버 파일의 메뉴에서 **압축 풀기**를 선택하세요. 현재 폴더를 쓰거나 **다른 폴더 선택**으로 같은 기기나 서버의 다른 경로를 고를 수 있습니다. **새 폴더에 풀기**는 지정한 이름의 하위 폴더를 만들고, **이 폴더에 바로 풀기**는 압축에 든 항목을 선택한 경로에 놓습니다. 이름이 겹치는 항목에는 번호를 붙이며 기존 폴더와 합치거나 덮어쓰지 않습니다. ZIP, 7z, TAR, TAR.GZ/TGZ, TAR.BZ2/TBZ2/TBZ, TAR.XZ/TXZ, 단독 GZ·BZ2·XZ를 지원합니다. 암호로 보호된 압축 파일, 분할 압축, RAR는 지원하지 않습니다. TAR·7z의 링크와 특수 항목은 지원하지 않으며, ZIP 항목은 일반 파일이나 폴더로만 추출합니다.
 
 - `src/`: 앱과 네트워크 클라이언트의 Java 소스
 - `res/`, `AndroidManifest.xml`: 안드로이드 리소스와 앱 설정
@@ -30,7 +30,7 @@ keytool -genkeypair -keystore "$HOME/ferry-dev.p12" -storetype PKCS12 \
 
 read -rsp 'Keystore password: ' FERRY_KS_PASS; echo
 export FERRY_KS_PASS
-FERRY_KEYSTORE="$HOME/ferry-dev.p12" VERSION_CODE=56 VERSION_NAME=1.29.1 bash build.sh
+FERRY_KEYSTORE="$HOME/ferry-dev.p12" VERSION_CODE=57 VERSION_NAME=1.30.0 bash build.sh
 unset FERRY_KS_PASS
 ```
 
