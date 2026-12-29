@@ -55,8 +55,7 @@ public class GalleryActivity extends Activity {
     private MangaOcr ocr;
     private Bitmap ocrSource;
     private int ocrRegion;
-    private android.widget.ScrollView ocrPanel;
-    private TextView ocrButton, ocrText;
+    private TextView ocrButton;
     private volatile int enhancementRequest;
     private Bitmap enhancementSource, enhanced;
     private LinearLayout bar, controls;
@@ -71,7 +70,10 @@ public class GalleryActivity extends Activity {
 
     private static final class PreviewView extends View {
         private final Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG);
+        private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.SUBPIXEL_TEXT_FLAG);
+        private final android.graphics.Rect ink = new android.graphics.Rect();
         private final RectF bounds = new RectF();
+        private List<MangaOcrOverlay.Line> ocrLines = java.util.Collections.emptyList();
         private Bitmap bitmap;
         private int region;
         private final android.graphics.Rect source = new android.graphics.Rect();
@@ -85,6 +87,11 @@ public class GalleryActivity extends Activity {
             if (bitmap == next && region == part) return;
             bitmap = next;
             region = part;
+            invalidate();
+        }
+
+        void showOcr(List<MangaOcrOverlay.Line> lines) {
+            ocrLines = lines;
             invalidate();
         }
 
@@ -104,6 +111,7 @@ public class GalleryActivity extends Activity {
             float x = (getWidth() - w) / 2f, y = (getHeight() - h) / 2f;
             bounds.set(x, y, x + w, y + h);
             canvas.drawBitmap(bitmap, source, bounds, paint);
+            MangaOcrOverlay.draw(canvas, bounds, ocrLines, textPaint, ink);
         }
     }
 
@@ -296,15 +304,6 @@ public class GalleryActivity extends Activity {
         controls.addView(next);
         updateNavLabels();
         root.addView(controls);
-        ocrPanel = new android.widget.ScrollView(this);
-        ocrPanel.setBackgroundColor(0xFF202020);
-        ocrText = Ui.text(this, "", 20, Color.WHITE, false);
-        ocrText.setPadding(Ui.dp(16), Ui.dp(10), Ui.dp(16), Ui.dp(12));
-        ocrText.setTextIsSelectable(true);
-        ocrText.setAccessibilityLiveRegion(ACCESSIBILITY_LIVE_REGION_POLITE);
-        ocrPanel.addView(ocrText, new FrameLayout.LayoutParams(-1, -2));
-        ocrPanel.setVisibility(GONE);
-        root.addView(ocrPanel, new LinearLayout.LayoutParams(-1, Ui.dp(132)));
         setContentView(root);
     }
 
@@ -476,7 +475,6 @@ public class GalleryActivity extends Activity {
         fullscreen = on;
         bar.setVisibility(on ? GONE : VISIBLE);
         controls.setVisibility(on ? GONE : VISIBLE);
-        updateOcrVisibility();
         Immersive.set(this, on);
     }
 
@@ -590,13 +588,9 @@ public class GalleryActivity extends Activity {
         return ocrEnabled && manga && !files.isEmpty() && !MediaPreview.video(files.get(index));
     }
 
-    private void updateOcrVisibility() {
-        ocrPanel.setVisibility(!fullscreen && hasOcrPage() ? VISIBLE : GONE);
-    }
-
     private void updateOcr() {
-        updateOcrVisibility();
         if (!hasOcrPage()) {
+            image.showOcr(java.util.Collections.emptyList());
             ocrSource = null;
             if (ocr != null && (!ocrEnabled || !manga)) {
                 ocr.close();
@@ -610,18 +604,19 @@ public class GalleryActivity extends Activity {
         Bitmap source = preview == null ? null : preview.bitmap;
         int part = region(index, half);
         if (source == null) {
+            image.showOcr(java.util.Collections.emptyList());
             if (ocr != null) ocr.discard();
             ocrSource = null;
-            ocrText.setText(preview != null && preview.failed ? "이미지를 읽을 수 없어 OCR을 실행하지 못했어요."
-                    : "OCR: 이미지 불러오는 중…");
             return;
         }
         if (source == ocrSource && part == ocrRegion) return;
         ocrSource = source;
         ocrRegion = part;
-        ocrPanel.scrollTo(0, 0);
-        ocrText.setText("글자 인식 중…");
-        if (ocr == null) ocr = new MangaOcr(this, ocrText::setText);
+        image.showOcr(java.util.Collections.emptyList());
+        if (ocr == null) ocr = new MangaOcr(this, (lines, error) -> {
+            image.showOcr(lines);
+            if (error != null) Ui.toast(this, error);
+        });
         ocr.read(source, part);
     }
 

@@ -64,7 +64,8 @@ async function readPage(id) {
                 const lines = (data.blocks || []).flatMap(block => block.paragraphs.flatMap(
                     paragraph => paragraph.lines.map(line => ({
                         text: line.text.trim(),
-                        confidence: line.confidence
+                        confidence: line.confidence,
+                        box: line.bbox
                     }))
                 )).filter(line => line.text).slice(0, 250);
                 FerryOcr.complete(current, JSON.stringify(lines), false);

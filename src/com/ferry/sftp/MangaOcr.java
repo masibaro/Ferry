@@ -26,6 +26,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.Collections;
+import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -36,16 +37,23 @@ final class MangaOcr {
             + "connect-src 'self' blob:; worker-src blob:";
 
     interface Listener {
-        void result(String text);
+        void result(List<MangaOcrOverlay.Line> lines, String error);
     }
 
     private static final class Page {
         final int request;
         final byte[] png;
+        final Bitmap source;
+        final Rect crop;
+        final int width, height;
 
-        Page(int request, byte[] png) {
+        Page(int request, byte[] png, Bitmap source, Rect crop, int width, int height) {
             this.request = request;
             this.png = png;
+            this.source = source;
+            this.crop = crop;
+            this.width = width;
+            this.height = height;
         }
     }
 
@@ -77,10 +85,10 @@ final class MangaOcr {
         encoder.execute(() -> {
             if (id != request) return;
             try {
-                byte[] png = encode(source, region);
+                Page encoded = encode(id, source, region);
                 App.ui(() -> {
                     if (id != request) return;
-                    page = new Page(id, png);
+                    page = encoded;
                     dispatch();
                 });
             } catch (RuntimeException | OutOfMemoryError error) {
@@ -194,41 +202,37 @@ final class MangaOcr {
     private void fail(String reason, Throwable error) {
         Log.w("Ferry", reason, error);
         reset();
-        listener.result("글자를 인식할 수 없어요. OCR을 다시 켜거나 다음 페이지에서 시도해 주세요.");
+        listener.result(Collections.emptyList(), "글자를 인식할 수 없어요. 다음 페이지에서 다시 시도해 주세요.");
     }
 
     private final class Results {
         @JavascriptInterface public void complete(int id, String lines, boolean failed) {
             App.ui(() -> {
-                if (id != request || page == null) return;
+                Page current = page;
+                if (id != request || current == null) return;
                 if (failed) {
                     fail("OCR worker could not recognize the page", null);
                     return;
                 }
-                try {
-                    String text = format(lines);
-                    page = null;
-                    App.cancelUi(timeout);
-                    listener.result(text.isEmpty() ? "읽을 수 있는 글자를 찾지 못했어요." : text);
-                } catch (JSONException error) {
-                    fail("Invalid OCR result", error);
-                }
+                page = null;
+                encoder.execute(() -> {
+                    if (id != request) return;
+                    try {
+                        List<MangaOcrOverlay.Line> overlay = MangaOcrOverlay.prepare(current.source,
+                                current.crop, current.width, current.height, lines, () -> id != request);
+                        App.ui(() -> {
+                            if (id != request) return;
+                            App.cancelUi(timeout);
+                            listener.result(overlay, null);
+                        });
+                    } catch (JSONException | RuntimeException | OutOfMemoryError error) {
+                        App.ui(() -> {
+                            if (id == request) fail("Could not prepare OCR overlay", error);
+                        });
+                    }
+                });
             });
         }
-    }
-
-    static String format(String data) throws JSONException {
-        JSONArray lines = new JSONArray(data);
-        StringBuilder text = new StringBuilder();
-        for (int i = 0; i < lines.length(); i++) {
-            JSONObject line = lines.getJSONObject(i);
-            String value = line.getString("text").trim();
-            if (value.isEmpty()) continue;
-            if (text.length() > 0) text.append('\n');
-            if (line.getDouble("confidence") < 65) text.append("[불확실] ");
-            text.append(value);
-        }
-        return text.toString();
     }
 
     static Rect sourceRect(Bitmap source, int region) {
@@ -237,7 +241,7 @@ final class MangaOcr {
                 region == 1 ? width / 2 : width, source.getHeight());
     }
 
-    private static byte[] encode(Bitmap source, int region) {
+    private static Page encode(int id, Bitmap source, int region) {
         Rect crop = sourceRect(source, region);
         double scale = Math.min(2, 2400.0 / Math.max(crop.width(), crop.height()));
         int width = Math.max(1, (int) Math.round(crop.width() * scale));
@@ -251,7 +255,7 @@ final class MangaOcr {
             if (!scaled.compress(Bitmap.CompressFormat.PNG, 100, bytes)) {
                 throw new IllegalStateException("Could not encode OCR image");
             }
-            return bytes.toByteArray();
+            return new Page(id, bytes.toByteArray(), source, crop, width, height);
         } finally {
             scaled.recycle();
         }
