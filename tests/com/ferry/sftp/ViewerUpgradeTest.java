@@ -160,6 +160,7 @@ public class ViewerUpgradeTest {
         boolean existed = prefs.contains("p:private_notifications");
         int previous = prefs.getInt("p:private_notifications", 0);
         prefs.edit().putInt("p:private_notifications", 1).commit();
+        Store.get(RuntimeEnvironment.getApplication()).setPref("private_notifications", 1);
         var service = org.robolectric.Robolectric.buildService(KeepAliveService.class).create().startCommand(0, 1);
         try {
             var notification = org.robolectric.Shadows.shadowOf(service.get()).getLastForegroundNotification();
@@ -167,12 +168,13 @@ public class ViewerUpgradeTest {
             assertEquals("Ferry", notification.extras.getString(android.app.Notification.EXTRA_TITLE));
             assertEquals("미디어 재생 중", notification.extras.getString(android.app.Notification.EXTRA_TEXT));
             prefs.edit().putInt("p:private_notifications", 0).commit();
+            Store.get(RuntimeEnvironment.getApplication()).setPref("private_notifications", 0);
             service.startCommand(0, 2);
             notification = org.robolectric.Shadows.shadowOf(service.get()).getLastForegroundNotification();
             assertEquals(android.app.Notification.VISIBILITY_PRIVATE, notification.visibility);
         } finally {
             service.destroy();
-            if (existed) prefs.edit().putInt("p:private_notifications", previous).commit();
+            if (existed) Store.get(RuntimeEnvironment.getApplication()).setPref("private_notifications", previous);
             else prefs.edit().remove("p:private_notifications").commit();
         }
     }
