@@ -43,13 +43,15 @@ final class PlaybackHistory {
 
     private final SharedPreferences preferences;
     private final String key;
+    private final Context context;
 
     PlaybackHistory(Context context) {
         this(context, VIDEO);
     }
 
     PlaybackHistory(Context context, String kind) {
-        preferences = context.getApplicationContext().getSharedPreferences("ferry_playback", Context.MODE_PRIVATE);
+        this.context = context.getApplicationContext();
+        preferences = this.context.getSharedPreferences("ferry_playback", Context.MODE_PRIVATE);
         key = kind.isEmpty() ? "recent" : "recent_" + kind;
     }
 
@@ -71,6 +73,7 @@ final class PlaybackHistory {
     }
 
     void startFolder(String serverId, String path, int position, int half, int split) {
+        if (!Privacy.recordHistory(context)) return;
         List<Entry> entries = entries();
         if (!entries.isEmpty()) {
             Entry latest = entries.get(0);
@@ -108,6 +111,7 @@ final class PlaybackHistory {
     }
 
     void startReading(String serverId, String path, int position, String reader) {
+        if (!Privacy.recordHistory(context)) return;
         List<Entry> entries = entries();
         entries.removeIf(entry -> entry.matches(serverId, path));
         entries.add(0, new Entry(serverId, path, position, reader, 0, -1));
@@ -115,6 +119,7 @@ final class PlaybackHistory {
     }
 
     void checkpoint(String serverId, String path, int position) {
+        if (!Privacy.recordHistory(context)) return;
         List<Entry> entries = entries();
         for (int i = 0; i < entries.size(); i++) {
             Entry entry = entries.get(i);

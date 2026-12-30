@@ -9,6 +9,7 @@ import android.text.method.PasswordTransformationMethod;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.EditText;
+import android.widget.CheckBox;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -52,8 +53,9 @@ public class ServerEditActivity extends Activity {
     private boolean useKey;
     private int lastDefaultPort = 22;
 
-    private EditText name, host, port, user, password, key, passphrase, startPath;
-    private LinearLayout passwordBox, keyBox, sshBox, cloudBox;
+    private EditText name, host, port, user, password, key, passphrase, startPath, group, connectTimeout, readTimeout, ftpEncoding;
+    private CheckBox ftpPassive, legacyRsa;
+    private LinearLayout passwordBox, keyBox, sshBox, cloudBox, ftpOptions, rsaOptions;
     private EditText clientId, clientSecret;
     private TextView connectButton, cloudHelp, secretLabel, idLabel;
     private String refreshToken = "";
@@ -106,6 +108,10 @@ public class ServerEditActivity extends Activity {
         name.setText(server.name);
         label(f, "이름");
         f.addView(name, Ui.lp(-1, -2));
+        label(f, "그룹 (선택)");
+        group = Ui.field(this, "예: 집 · 업무", InputType.TYPE_CLASS_TEXT);
+        group.setText(server.group);
+        f.addView(group, Ui.lp(-1, -2));
 
         label(f, "프로토콜");
         protoTabs = segmented(f, new String[]{"SFTP", "FTP", "FTPS", "Dropbox", "Drive"}, indexOf(protocol), i -> {
@@ -164,6 +170,8 @@ public class ServerEditActivity extends Activity {
         key = Ui.field(this, "-----BEGIN OPENSSH PRIVATE KEY-----",
                 InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         key.setTypeface(android.graphics.Typeface.MONOSPACE);
+        key.setSaveEnabled(false);
+        key.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);
         key.setTextSize(11.5f);
         key.setMinLines(4);
         key.setMaxLines(8);
@@ -174,7 +182,7 @@ public class ServerEditActivity extends Activity {
             Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*");
             startActivityForResult(i, PICK_KEY);
         });
-        pick.setMinHeight(Ui.dp(44));
+        pick.setMinHeight(Ui.dp(48));
         LinearLayout.LayoutParams pk = Ui.lp(-2, -2);
         pk.topMargin = Ui.dp(10);
         keyBox.addView(pick, pk);
@@ -215,6 +223,33 @@ public class ServerEditActivity extends Activity {
         startPath.setText(server.startPath);
         f.addView(startPath, Ui.lp(-1, -2));
 
+        label(f, "연결 시간 제한 (초 · 5–120)");
+        connectTimeout = Ui.field(this, "15", InputType.TYPE_CLASS_NUMBER);
+        connectTimeout.setText(String.valueOf(server.connectTimeoutSeconds));
+        f.addView(connectTimeout, Ui.lp(-1, -2));
+        label(f, "응답 시간 제한 (초 · 5–600)");
+        readTimeout = Ui.field(this, "30", InputType.TYPE_CLASS_NUMBER);
+        readTimeout.setText(String.valueOf(server.readTimeoutSeconds));
+        f.addView(readTimeout, Ui.lp(-1, -2));
+        f.addView(Ui.text(this, "SFTP·FTP·FTPS에 적용해요. 계정 연결과 클라우드 통신은 별도의 제한을 사용해요.",
+                12.5f, Ui.SUB, false));
+        ftpOptions = new LinearLayout(this);
+        ftpOptions.setOrientation(LinearLayout.VERTICAL);
+        label(ftpOptions, "FTP 파일 이름 인코딩");
+        ftpEncoding = Ui.field(this, "UTF-8 · EUC-KR · windows-949", InputType.TYPE_CLASS_TEXT);
+        ftpEncoding.setText(server.ftpEncoding);
+        ftpOptions.addView(ftpEncoding, Ui.lp(-1, -2));
+        ftpPassive = option(ftpOptions, "FTP 수동(Passive) 모드", server.ftpPassive);
+        ftpOptions.addView(Ui.text(this, "대부분의 네트워크에서는 수동 모드가 필요해요. 끄면 능동(Active) 모드를 사용해요.",
+                12.5f, Ui.SUB, false));
+        f.addView(ftpOptions, Ui.lp(-1, -2));
+        rsaOptions = new LinearLayout(this);
+        rsaOptions.setOrientation(LinearLayout.VERTICAL);
+        legacyRsa = option(rsaOptions, "레거시 ssh-rsa (SHA-1) 허용", server.legacySshRsa);
+        rsaOptions.addView(Ui.text(this, "오래된 서버에만 필요해요. 새 서버는 기본적으로 꺼져 있어요. "
+                + "기존 연결은 호환성을 위해 이전 설정을 유지해요.", 12.5f, Ui.SUB, false));
+        f.addView(rsaOptions, Ui.lp(-1, -2));
+
         status = Ui.text(this, "", 13, Ui.SUB, false);
         status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         status.setLineSpacing(Ui.dp(2), 1f);
@@ -248,6 +283,17 @@ public class ServerEditActivity extends Activity {
         field.setTransformationMethod(ASTERISK_MASK);
         field.setText(value);
         return field;
+    }
+
+    private CheckBox option(LinearLayout parent, String text, boolean checked) {
+        CheckBox box = new CheckBox(this);
+        box.setText(text);
+        box.setTextColor(Ui.TEXT);
+        box.setButtonTintList(android.content.res.ColorStateList.valueOf(Ui.ACCENT));
+        box.setChecked(checked);
+        box.setMinHeight(Ui.dp(48));
+        parent.addView(box, Ui.lp(-1, -2));
+        return box;
     }
 
     private TextView label(LinearLayout parent, String s) {
@@ -313,6 +359,8 @@ public class ServerEditActivity extends Activity {
                     + OAuth.REDIRECT + " 를 추가하고 앱 키를 붙여넣으세요.");
         }
         boolean sftp = Server.SFTP.equals(protocol);
+        ftpOptions.setVisibility(!cloud && !sftp ? View.VISIBLE : View.GONE);
+        rsaOptions.setVisibility(sftp ? View.VISIBLE : View.GONE);
         authTabs[1].setVisibility(sftp ? View.VISIBLE : View.GONE);
         if (!sftp) useKey = false;
         paint(authTabs, useKey ? 1 : 0);
@@ -325,6 +373,17 @@ public class ServerEditActivity extends Activity {
     private Server collect() {
         Server s = server.copy();
         s.name = name.getText().toString().trim();
+        s.group = group.getText().toString().trim();
+        try {
+            s.connectTimeoutSeconds = Integer.parseInt(connectTimeout.getText().toString().trim());
+            s.readTimeoutSeconds = Integer.parseInt(readTimeout.getText().toString().trim());
+        } catch (NumberFormatException e) {
+            s.connectTimeoutSeconds = 0;
+            s.readTimeoutSeconds = 0;
+        }
+        s.ftpEncoding = ftpEncoding.getText().toString().trim();
+        s.ftpPassive = ftpPassive.isChecked();
+        s.legacySshRsa = legacyRsa.isChecked();
         s.protocol = protocol;
         if (s.isCloud()) {
             s.host = clientId.getText().toString().trim();
@@ -357,6 +416,9 @@ public class ServerEditActivity extends Activity {
     }
 
     private String validate(Server s) {
+        if (s.group.length() > 128) return "그룹 이름은 128자 이하여야 해요";
+        if (s.connectTimeoutSeconds < 5 || s.connectTimeoutSeconds > 120) return "연결 제한은 5–120초 사이여야 해요";
+        if (s.readTimeoutSeconds < 5 || s.readTimeoutSeconds > 600) return "응답 제한은 5–600초 사이여야 해요";
         if (s.isCloud()) {
             if (s.host.isEmpty()) return Server.GDRIVE.equals(s.protocol) ? "클라이언트 ID를 입력하세요" : "앱 키를 입력하세요";
             if (Server.GDRIVE.equals(s.protocol) && s.passphrase.isEmpty()) return "클라이언트 보안 비밀을 입력하세요";
@@ -364,6 +426,13 @@ public class ServerEditActivity extends Activity {
             return null;
         }
         if (s.host.isEmpty()) return "호스트를 입력하세요";
+        if (!Server.SFTP.equals(s.protocol)) {
+            try {
+                if (!java.nio.charset.Charset.isSupported(s.ftpEncoding)) return "지원하지 않는 FTP 문자 인코딩이에요";
+            } catch (IllegalArgumentException e) {
+                return "FTP 문자 인코딩 이름을 확인하세요";
+            }
+        }
         if (s.port < 1 || s.port > 65535) return "포트는 1–65535 사이여야 해요";
         if (s.user.isEmpty() && !Server.FTP.equals(s.protocol) && !Server.FTPS.equals(s.protocol)) return "사용자 이름을 입력하세요";
         if (s.useKey && s.keyText.trim().isEmpty()) return "개인 키를 붙여넣거나 파일로 불러오세요";
@@ -506,7 +575,10 @@ public class ServerEditActivity extends Activity {
                 ByteArrayOutputStream out = new ByteArrayOutputStream();
                 byte[] buf = new byte[4096];
                 int n;
-                while ((n = in.read(buf)) > 0 && out.size() < 256 * 1024) out.write(buf, 0, n);
+                while ((n = in.read(buf)) != -1) {
+                    if (out.size() + n > 256 * 1024) throw new java.io.IOException("Private key too large");
+                    out.write(buf, 0, n);
+                }
                 key.setText(new String(out.toByteArray(), "UTF-8"));
             } catch (Exception e) {
                 Ui.toast(this, "키 파일을 읽을 수 없어요");

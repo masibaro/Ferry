@@ -17,6 +17,7 @@ final class Http {
     static class StatusException extends IOException {
         final int code;
         final String body;
+        long retryAfterMillis;
 
         StatusException(int code, String body) {
             super("서버 오류 " + code + summary(body));
@@ -51,7 +52,10 @@ final class Http {
             ByteArrayOutputStream out = new ByteArrayOutputStream();
             byte[] buf = new byte[8192];
             int n;
-            while ((n = src.read(buf)) != -1 && out.size() < (4 << 20)) out.write(buf, 0, n);
+            while ((n = src.read(buf)) != -1) {
+                if (out.size() + n > (4 << 20)) throw new IOException("클라우드 응답이 너무 커요");
+                out.write(buf, 0, n);
+            }
             return new String(out.toByteArray(), StandardCharsets.UTF_8);
         }
     }
@@ -70,7 +74,13 @@ final class Http {
             }
             int code = c.getResponseCode();
             if (code >= 200 && code < 300) return readAll(c.getInputStream());
-            throw new StatusException(code, readAll(c.getErrorStream()));
+            StatusException error = new StatusException(code, readAll(c.getErrorStream()));
+            String delay = c.getHeaderField("Retry-After");
+            if (delay != null) {
+                try { error.retryAfterMillis = Math.max(0, Math.min(5, Long.parseLong(delay))) * 1000; }
+                catch (NumberFormatException ignored) { /* HTTP-date falls back to bounded backoff. */ }
+            }
+            throw error;
         } finally {
             c.disconnect();
         }

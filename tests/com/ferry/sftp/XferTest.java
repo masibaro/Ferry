@@ -3,7 +3,7 @@ import org.junit.Test; import org.junit.runner.RunWith;
 import org.robolectric.*; import org.robolectric.annotation.Config;
 import android.content.*; import static org.junit.Assert.*;
 @RunWith(RobolectricTestRunner.class)
-@Config(sdk=34, manifest="/root/ferry/AndroidManifest.xml", resourceDir="/root/ferry/res")
+@Config(sdk=34, manifest="AndroidManifest.xml", resourceDir="res")
 public class XferTest {
   @Test public void hist() throws Exception {
     Context ctx = RuntimeEnvironment.getApplication();

@@ -9,6 +9,8 @@ import android.text.InputFilter;
 import android.text.InputType;
 import android.text.SpannableString;
 import android.text.Spanned;
+import android.text.TextWatcher;
+import android.text.Editable;
 import android.text.style.BackgroundColorSpan;
 import android.text.style.ForegroundColorSpan;
 import android.view.Gravity;
@@ -25,6 +27,7 @@ import android.widget.ListView;
 import android.widget.TextView;
 
 import com.ferry.sftp.net.Server;
+import com.ferry.sftp.net.Paths;
 
 import java.io.File;
 import java.io.FileInputStream;
@@ -79,6 +82,9 @@ public class TextActivity extends Activity {
     private int editOffset;
     private File savedDraft;
     private ReaderBrightness readerBrightness;
+    private TextEdits edits;
+    private boolean applyingEdit;
+    private String editSearch = "", replacement = "";
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -456,10 +462,24 @@ public class TextActivity extends Activity {
         saveButton = Ui.barButton(this, "저장", "텍스트 파일 저장", v -> saveEditor());
         actions.addView(saveButton);
         editorPanel.addView(actions);
+        LinearLayout tools = new LinearLayout(this);
+        tools.addView(Ui.button(this, "실행취소", false, v -> history(false)));
+        tools.addView(Ui.button(this, "다시실행", false, v -> history(true)));
+        tools.addView(Ui.button(this, "찾기/바꾸기", false, v -> replaceEditor()));
+        tools.addView(Ui.button(this, "다른 이름", false, v -> {
+            if (saving || staleDraft) return;
+            Ui.prompt(this, "같은 폴더에 다른 이름으로 저장 (기존 파일 덮어쓰기 안 함)", name, "저장", value -> {
+                try { saveEditor(Paths.child(Paths.parent(path), value)); }
+                catch (IOException error) { updateEditorStatus(error.getMessage()); }
+            });
+        }));
+        editorPanel.addView(AdaptiveLayout.readerBar(tools));
         editorStatus = Ui.text(this, "", 13, THEMES[theme][1], false);
         editorStatus.setPadding(Ui.dp(16), Ui.dp(6), Ui.dp(16), Ui.dp(6));
         editorPanel.addView(editorStatus);
         editor = new EditText(this);
+        editor.setSaveEnabled(false);
+        editor.setSaveFromParentEnabled(false);
         editor.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE
                 | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         editor.setGravity(Gravity.TOP | Gravity.START);
@@ -470,6 +490,23 @@ public class TextActivity extends Activity {
         editor.setFilters(new InputFilter[]{new InputFilter.LengthFilter(TextDocument.EDIT_LIMIT)});
         editor.setText(draft);
         editor.setSelection(Math.max(0, Math.min(editor.length(), start)), Math.max(0, Math.min(editor.length(), end)));
+        edits = new TextEdits();
+        editor.addTextChangedListener(new TextWatcher() {
+            private String removed;
+            private int selectionStart, selectionEnd;
+            @Override public void beforeTextChanged(CharSequence text, int start, int count, int after) {
+                if (applyingEdit) return;
+                removed = text.subSequence(start, start + count).toString();
+                selectionStart = editor.getSelectionStart(); selectionEnd = editor.getSelectionEnd();
+            }
+            @Override public void onTextChanged(CharSequence text, int start, int before, int count) {
+                if (!applyingEdit && !edits.record(start, removed, text.subSequence(start, start + count).toString(),
+                        selectionStart, selectionEnd)) {
+                    updateEditorStatus("큰 변경으로 실행취소 기록을 초기화했어요 (기록 최대 64단계/1Mi 문자)");
+                }
+            }
+            @Override public void afterTextChanged(Editable text) {}
+        });
         editorPanel.addView(editor, new LinearLayout.LayoutParams(-1, 0, 1));
         screen.addView(editorPanel, new FrameLayout.LayoutParams(-1, -1));
         reader.setVisibility(View.GONE);
@@ -484,36 +521,129 @@ public class TextActivity extends Activity {
     }
 
     private void saveEditor() {
+        saveEditor(null);
+    }
+
+    private void saveEditor(String destination) {
         if (saving || staleDraft) return;
         String draft = normalize(editor.getText().toString());
-        if (draft.equals(full)) {
+        if (draft.equals(full) && destination == null) {
             Ui.toast(this, "변경된 내용이 없어요");
             return;
         }
         saving = true;
         updateEditorStatus("저장 중…");
         TextDocument original = document;
-        App.queue(() -> {
+        String sourcePath = path;
+        boolean queued = Transfers.run(this, "텍스트 저장", server.label(), name, task -> {
             try {
-                TextDocument saved = original.save(App.connected(this, server), path, draft);
+                task.checkpoint();
+                task.total = original.encode(draft).length;
+                TextDocument saved = original.save(App.connected(this, server), sourcePath, draft, destination,
+                        task::progress, () -> task.cancel);
                 App.ui(() -> {
                     if (closed) return;
+                    if (destination != null) {
+                        path = destination;
+                        name = Paths.name(destination);
+                        getIntent().putExtra("path", path).putExtra("name", name);
+                        reading.startReading(server.id, path, percent(editOffset), "text");
+                    }
                     document = saved;
                     full = draft;
                     starts = splitOffsets(draft);
                     matchStart = -1;
                     ((BaseAdapter) list.getAdapter()).notifyDataSetChanged();
                     saving = false;
-                    updateEditorStatus("저장했어요");
+                    updateEditorStatus("저장했어요 · " + name);
                 });
-            } catch (IOException | IllegalStateException | SecurityException e) {
+            } catch (Exception e) {
                 App.ui(() -> {
                     if (closed) return;
                     saving = false;
                     updateEditorStatus("저장하지 못했어요 · " + e.getMessage());
                 });
+                throw e;
+            }
+        }, () -> {
+            if (!closed && saving) {
+                saving = false;
+                updateEditorStatus("저장을 완료하지 못했어요. 전송 기록에서 취소/오류를 확인해 주세요");
             }
         });
+        if (!queued) {
+            saving = false;
+            updateEditorStatus("저장 전송을 시작하지 못했어요. 전송 기록을 확인해 주세요");
+        }
+    }
+
+    private void history(boolean redo) {
+        if (saving || editor == null) return;
+        try {
+            TextEdits.Edit change = redo ? edits.redo(editor.getText().toString(), editor.getSelectionStart(), editor.getSelectionEnd())
+                    : edits.undo(editor.getText().toString(), editor.getSelectionStart(), editor.getSelectionEnd());
+            if (change == null) { Ui.toast(this, redo ? "다시실행할 변경이 없어요" : "실행취소할 변경이 없어요"); return; }
+            applyingEdit = true;
+            try {
+                editor.getText().replace(change.start, change.start + change.removed.length(), change.inserted);
+                editor.setSelection(Math.max(0, Math.min(editor.length(), change.selectionStart)),
+                        Math.max(0, Math.min(editor.length(), change.selectionEnd)));
+            } finally { applyingEdit = false; }
+        } catch (IllegalStateException error) {
+            edits.clear(); updateEditorStatus(error.getMessage());
+        }
+    }
+
+    private void replaceEditor() {
+        if (saving || editor == null) return;
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(Ui.dp(16), Ui.dp(8), Ui.dp(16), Ui.dp(8));
+        EditText find = new EditText(this), replace = new EditText(this);
+        find.setHint("찾을 내용 (대소문자 구분, 정규식 아님)"); find.setText(editSearch);
+        replace.setHint("바꿀 내용 (비워두면 삭제)"); replace.setText(replacement);
+        box.addView(find); box.addView(replace);
+        TextView result = new TextView(this);
+        box.addView(result);
+        box.addView(Ui.button(this, "다음 찾기", false, v -> {
+            editSearch = find.getText().toString();
+            if (editSearch.isEmpty()) { result.setText("찾을 내용을 입력해 주세요"); return; }
+            String text = editor.getText().toString();
+            int at = text.indexOf(editSearch, Math.max(0, editor.getSelectionEnd()));
+            if (at < 0) at = text.indexOf(editSearch);
+            if (at < 0) { result.setText("검색 결과가 없어요"); return; }
+            editor.setSelection(at, at + editSearch.length());
+            result.setText("선택한 위치 " + (at + 1));
+        }));
+        box.addView(Ui.button(this, "선택 바꾸기", false, v -> {
+            if (saving) return;
+            editSearch = find.getText().toString(); replacement = replace.getText().toString();
+            int start = Math.min(editor.getSelectionStart(), editor.getSelectionEnd());
+            int end = Math.max(editor.getSelectionStart(), editor.getSelectionEnd());
+            if (editSearch.isEmpty() || start < 0 || !editor.getText().subSequence(start, end).toString().equals(editSearch)) {
+                result.setText("다음 찾기로 일치하는 내용을 선택해 주세요"); return;
+            }
+            if ((long) editor.length() - (end - start) + replacement.length() > TextDocument.EDIT_LIMIT) {
+                result.setText("편집 용량 한도를 넘어요"); return;
+            }
+            editor.getText().replace(start, end, replacement);
+            editor.setSelection(start + replacement.length());
+            result.setText("선택 내용을 바꿨어요");
+        }));
+        box.addView(Ui.button(this, "모두 바꾸기", false, v -> {
+            if (saving) return;
+            editSearch = find.getText().toString(); replacement = replace.getText().toString();
+            try {
+                String before = editor.getText().toString();
+                String after = TextEdits.replaceAll(before, editSearch, replacement, TextDocument.EDIT_LIMIT);
+                if (before.equals(after)) result.setText("변경된 내용이 없어요");
+                else {
+                    editor.getText().replace(0, editor.length(), after);
+                    result.setText("모두 바꿨어요");
+                }
+            } catch (IOException error) { result.setText(error.getMessage()); }
+        }));
+        new android.app.AlertDialog.Builder(this).setTitle("찾기/바꾸기").setView(box).setNegativeButton("닫기", null).show();
     }
 
     private void closeEditor() {
@@ -538,6 +668,7 @@ public class TextActivity extends Activity {
     @Override protected void onSaveInstanceState(Bundle state) {
         super.onSaveInstanceState(state);
         if (editor == null) return;
+        state.putBoolean("editing", true);
         File temp = null;
         try {
             temp = CacheFiles.temp(this, "text-draft-", ".txt");
@@ -563,14 +694,21 @@ public class TextActivity extends Activity {
 
     private String readDraft(Bundle state) {
         File file = draftFile(state);
-        if (file == null) return null;
+        if (file == null) {
+            if (state != null && (state.getBoolean("editing", false) || state.containsKey("editDraftFile"))) {
+                App.ui(() -> { if (!closed) Ui.toast(this, "편집 초안 기록이 없어 복원하지 못했어요. 원본만 열어요."); });
+            }
+            return null;
+        }
         try {
             if (file.length() > 3L * TextDocument.EDIT_LIMIT) throw new IOException("Draft exceeds size limit");
-            return new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8);
+            String draft = new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8);
+            if (draft.length() > TextDocument.EDIT_LIMIT) throw new IOException("Draft exceeds character limit");
+            return draft;
         } catch (IOException e) {
             android.util.Log.w("Ferry", "Could not restore text draft", e);
             App.ui(() -> {
-                if (!closed) Ui.toast(this, "편집 초안을 복원하지 못했어요");
+                if (!closed) Ui.toast(this, "편집 초안이 없거나 손상돼 복원하지 못했어요. 원본만 열어요.");
             });
             return null;
         }

@@ -27,9 +27,14 @@ final class Store implements Server.HostKeys {
 
     private static Store instance;
     private final SharedPreferences sp;
+    private final Context context;
+    private String serverError, favoriteError;
+    private static final String READER_RESTORE = "settings_reader_restore";
 
     private Store(Context c) {
-        sp = c.getApplicationContext().getSharedPreferences("ferry", Context.MODE_PRIVATE);
+        context = c.getApplicationContext();
+        sp = context.getSharedPreferences("ferry", Context.MODE_PRIVATE);
+        recoverSettings();
         recoverTransfers();
     }
 
@@ -54,6 +59,20 @@ final class Store implements Server.HostKeys {
         return data;
     }
 
+    synchronized byte[] exportSettings() throws IOException, JSONException {
+        JSONArray saved = new JSONArray(sp.getString("servers", "[]"));
+        JSONArray profiles = new JSONArray();
+        for (int i = 0; i < saved.length(); i++) profiles.put(portableProfile(saved.getJSONObject(i)));
+        JSONArray favs = validatedFavorites(new JSONArray(sp.getString("favs", "[]")));
+        JSONObject views = SettingsBackup.viewPreferences(sp);
+        JSONObject reader = SettingsBackup.preferences(context.getSharedPreferences("ferry_reader", Context.MODE_PRIVATE));
+        byte[] data = new JSONObject().put("format", SERVER_BACKUP_FORMAT).put("version", 2)
+                .put("servers", profiles).put("favorites", favs).put("reader", reader)
+                .put("views", views).toString(2).getBytes(StandardCharsets.UTF_8);
+        if (data.length > SERVER_BACKUP_LIMIT) throw new IOException("설정 파일이 너무 커요 (최대 1 MB).");
+        return data;
+    }
+
     int importServers(InputStream input) throws IOException, JSONException {
         ByteArrayOutputStream data = new ByteArrayOutputStream();
         byte[] buf = new byte[8192];
@@ -63,16 +82,33 @@ final class Store implements Server.HostKeys {
         }
         String text = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(data.toByteArray())).toString();
         JSONObject backup = new JSONObject(text);
-        if (!SERVER_BACKUP_FORMAT.equals(backup.opt("format")) || !Integer.valueOf(1).equals(backup.opt("version"))) {
+        Object version = backup.opt("version");
+        if (!SERVER_BACKUP_FORMAT.equals(backup.opt("format"))
+                || (!Integer.valueOf(1).equals(version) && !Integer.valueOf(2).equals(version))) {
             throw new IOException("지원하는 Ferry 서버 설정 파일이 아니에요.");
         }
         JSONArray profiles = backup.getJSONArray("servers");
         List<JSONObject> validated = new ArrayList<>();
         for (int i = 0; i < profiles.length(); i++) validated.add(portableProfile(profiles.getJSONObject(i)));
-        return mergeServerProfiles(validated);
+        Set<String> ids = new HashSet<>();
+        for (JSONObject profile : validated) {
+            if (!ids.add(profile.getString("id"))) throw new IOException("중복된 서버 식별자가 있어요.");
+        }
+        JSONArray favs = null;
+        JSONObject reader = null, views = null;
+        if (Integer.valueOf(2).equals(version)) {
+            favs = validatedFavorites(backup.getJSONArray("favorites"));
+            reader = backup.getJSONObject("reader");
+            views = backup.getJSONObject("views");
+            SettingsBackup.validate(reader, false);
+            SettingsBackup.validate(views, true);
+        }
+        return mergeSettings(validated, favs, reader, views);
     }
 
-    private synchronized int mergeServerProfiles(List<JSONObject> profiles) throws IOException, JSONException {
+    private synchronized int mergeSettings(List<JSONObject> profiles, JSONArray favs,
+                                            JSONObject reader, JSONObject views) throws IOException, JSONException {
+        if (!recoverSettings()) throw new IOException("이전 읽기 설정 복원을 마치지 못했어요. 다시 시도하세요.");
         JSONArray saved = new JSONArray(sp.getString("servers", "[]"));
         Set<String> ids = new HashSet<>();
         for (int i = 0; i < saved.length(); i++) ids.add(saved.getJSONObject(i).getString("id"));
@@ -83,10 +119,58 @@ final class Store implements Server.HostKeys {
                 added++;
             }
         }
-        if (added > 0 && !sp.edit().putString("servers", saved.toString()).commit()) {
-            throw new IOException("서버 목록을 저장하지 못했어요.");
+        SharedPreferences.Editor edit = sp.edit();
+        if (added > 0) edit.putString("servers", saved.toString());
+        if (favs != null) {
+            JSONArray merged = validatedFavorites(new JSONArray(sp.getString("favs", "[]")));
+            Set<String> paths = new HashSet<>();
+            for (int i = 0; i < merged.length(); i++) {
+                JSONObject f = merged.getJSONObject(i);
+                paths.add(f.getString("serverId") + "\n" + f.getString("path"));
+            }
+            for (int i = 0; i < favs.length(); i++) {
+                JSONObject f = favs.getJSONObject(i);
+                if ((ids.contains(f.getString("serverId")) || Server.LOCAL_ID.equals(f.getString("serverId")))
+                        && paths.add(f.getString("serverId") + "\n" + f.getString("path"))) merged.put(f);
+            }
+            edit.putString("favs", merged.toString());
+            SettingsBackup.restore(edit, views);
         }
+        if (reader != null) edit.putString(READER_RESTORE, reader.toString());
+        if (!edit.commit()) throw new IOException("설정을 저장하지 못했어요.");
+        if (!recoverSettings()) throw new IOException("서버 설정은 불러왔지만 읽기 설정 저장에 실패했어요. 다음 실행 때 다시 복원해요.");
         return added;
+    }
+
+    private boolean recoverSettings() {
+        String pending = sp.getString(READER_RESTORE, null);
+        if (pending == null) return true;
+        try {
+            JSONObject data = new JSONObject(pending);
+            SettingsBackup.validate(data, false);
+            if (!SettingsBackup.restore(context.getSharedPreferences("ferry_reader", Context.MODE_PRIVATE).edit(), data).commit())
+                return false;
+            return sp.edit().remove(READER_RESTORE).commit();
+        } catch (JSONException | IOException error) {
+            Diagnostics.event("SETTINGS_RESTORE_INTERRUPTED");
+            return false;
+        }
+    }
+
+    private static JSONArray validatedFavorites(JSONArray favs) throws IOException, JSONException {
+        JSONArray out = new JSONArray();
+        if (favs.length() > 10000) throw new IOException("즐겨찾기 항목이 너무 많아요.");
+        for (int i = 0; i < favs.length(); i++) {
+            JSONObject f = favs.getJSONObject(i), copy = new JSONObject();
+            for (String key : new String[]{"serverId", "path", "name"}) {
+                Object value = "name".equals(key) && !f.has(key) ? "" : f.get(key);
+                if (!(value instanceof String) || ((String) value).length() > 8192)
+                    throw new IOException("즐겨찾기 설정이 올바르지 않아요.");
+                copy.put(key, value);
+            }
+            out.put(copy);
+        }
+        return out;
     }
 
     private static JSONObject portableProfile(JSONObject profile) throws IOException, JSONException {
@@ -114,10 +198,35 @@ final class Store implements Server.HostKeys {
                 || ((boolean) key && !Server.SFTP.equals(protocol))) {
             throw new IOException("서버 연결 설정이 올바르지 않아요.");
         }
-        return out.put("port", port).put("useKey", key);
+        out.put("port", port).put("useKey", key);
+        for (String field : new String[]{"group", "ftpEncoding"}) {
+            Object value = profile.has(field) ? profile.get(field) : ("group".equals(field) ? "" : "UTF-8");
+            if (!(value instanceof String) || ((String) value).length() > 128)
+                throw new IOException("서버 추가 설정이 올바르지 않아요.");
+            out.put(field, value);
+        }
+        try {
+            if (!java.nio.charset.Charset.isSupported(out.getString("ftpEncoding"))) throw new IllegalArgumentException();
+        } catch (IllegalArgumentException e) {
+            throw new IOException("지원하지 않는 FTP 문자 인코딩이에요.");
+        }
+        for (String field : new String[]{"connectTimeoutSeconds", "readTimeoutSeconds"}) {
+            Object value = profile.has(field) ? profile.get(field) : ("connectTimeoutSeconds".equals(field) ? 15 : 30);
+            int max = "connectTimeoutSeconds".equals(field) ? 120 : 600;
+            if (!(value instanceof Integer) || (int) value < 5 || (int) value > max)
+                throw new IOException("서버 시간 제한이 올바르지 않아요.");
+            out.put(field, value);
+        }
+        for (String field : new String[]{"ftpPassive", "legacySshRsa"}) {
+            Object value = profile.has(field) ? profile.get(field) : true;
+            if (!(value instanceof Boolean)) throw new IOException("서버 추가 설정이 올바르지 않아요.");
+            out.put(field, value);
+        }
+        return out;
     }
 
     synchronized List<Server> servers() {
+        serverError = null;
         List<Server> out = new ArrayList<>();
         try {
             JSONArray a = new JSONArray(sp.getString("servers", "[]"));
@@ -145,14 +254,26 @@ final class Store implements Server.HostKeys {
                     }
                 } catch (IllegalStateException e) {
                     s.credentialsError = e.getMessage();
-                    android.util.Log.w("Ferry", "Credential storage unavailable");
+                    Diagnostics.event("CREDENTIAL_STORAGE_UNAVAILABLE");
                 }
                 s.startPath = o.optString("startPath");
+                s.group = o.optString("group");
+                s.connectTimeoutSeconds = o.optInt("connectTimeoutSeconds", 15);
+                s.readTimeoutSeconds = o.optInt("readTimeoutSeconds", 30);
+                s.ftpEncoding = o.optString("ftpEncoding", "UTF-8");
+                s.ftpPassive = o.optBoolean("ftpPassive", true);
+                s.legacySshRsa = o.optBoolean("legacySshRsa", true);
+                if (!o.has("legacySshRsa")) {
+                    a.getJSONObject(i).put("legacySshRsa", true);
+                    migrated = true;
+                }
                 out.add(s);
             }
             if (migrated) writeServers(a);
         } catch (JSONException e) {
-            android.util.Log.w("Ferry", "Could not read server profiles", e);
+            serverError = "서버 목록이 손상되어 읽지 못했어요. 저장된 원본은 변경하지 않았어요.";
+            out.clear();
+            Diagnostics.event("SERVER_PROFILES_INVALID");
         }
         return out;
     }
@@ -175,6 +296,12 @@ final class Store implements Server.HostKeys {
             o.put("user", s.user);
             o.put("useKey", s.useKey);
             o.put("startPath", s.startPath);
+            o.put("group", s.group);
+            o.put("connectTimeoutSeconds", s.connectTimeoutSeconds);
+            o.put("readTimeoutSeconds", s.readTimeoutSeconds);
+            o.put("ftpEncoding", s.ftpEncoding);
+            o.put("ftpPassive", s.ftpPassive);
+            o.put("legacySshRsa", s.legacySshRsa);
             writeCredentials(o, s);
             for (int i = 0; i < all.length(); i++) {
                 if (all.getJSONObject(i).getString("id").equals(s.id)) {
@@ -190,6 +317,8 @@ final class Store implements Server.HostKeys {
     }
 
     synchronized void deleteServer(String id) {
+        List<Fav> favs = favorites();
+        if (favoriteError != null) throw new IllegalStateException(favoriteError);
         try {
             JSONArray all = new JSONArray(sp.getString("servers", "[]"));
             for (int i = all.length() - 1; i >= 0; i--) {
@@ -199,9 +328,29 @@ final class Store implements Server.HostKeys {
         } catch (JSONException e) {
             throw new IllegalStateException("서버 정보를 삭제할 수 없어요", e);
         }
-        List<Fav> favs = favorites();
         for (int i = favs.size() - 1; i >= 0; i--) if (favs.get(i).serverId.equals(id)) favs.remove(i);
         writeFavs(favs);
+    }
+
+    synchronized boolean moveServer(String id, int direction) {
+        if (direction != -1 && direction != 1) return false;
+        try {
+            JSONArray all = new JSONArray(sp.getString("servers", "[]"));
+            for (int i = 0; i < all.length(); i++) {
+                if (!id.equals(all.getJSONObject(i).getString("id"))) continue;
+                int target = i + direction;
+                if (target < 0 || target >= all.length()) return false;
+                Object other = all.get(target);
+                all.put(target, all.get(i));
+                all.put(i, other);
+                if (!sp.edit().putString("servers", all.toString()).commit())
+                    throw new IllegalStateException("서버 순서를 저장하지 못했어요.");
+                return true;
+            }
+            return false;
+        } catch (JSONException e) {
+            throw new IllegalStateException("서버 목록이 손상되어 순서를 변경하지 않았어요.", e);
+        }
     }
 
     private static void writeCredentials(JSONObject o, Server s) throws JSONException {
@@ -217,6 +366,7 @@ final class Store implements Server.HostKeys {
     // ---- favorites ----
 
     synchronized List<Fav> favorites() {
+        favoriteError = null;
         List<Fav> out = new ArrayList<>();
         try {
             JSONArray a = new JSONArray(sp.getString("favs", "[]"));
@@ -228,10 +378,16 @@ final class Store implements Server.HostKeys {
                 f.name = o.optString("name");
                 out.add(f);
             }
-        } catch (JSONException ignored) {
-            // corrupted -> empty
+        } catch (JSONException error) {
+            favoriteError = "즐겨찾기 목록이 손상되어 읽지 못했어요. 저장된 원본은 변경하지 않았어요.";
+            out.clear();
+            Diagnostics.event("FAVORITES_INVALID");
         }
         return out;
+    }
+
+    synchronized String storageWarning() {
+        return serverError != null ? serverError : favoriteError;
     }
 
     synchronized List<Fav> favorites(String serverId) {
@@ -248,6 +404,7 @@ final class Store implements Server.HostKeys {
     /** @return true when the path is a favorite after the call. */
     synchronized boolean toggleFavorite(String serverId, String path, String name) {
         List<Fav> all = favorites();
+        if (favoriteError != null) throw new IllegalStateException(favoriteError);
         for (int i = 0; i < all.size(); i++) {
             Fav f = all.get(i);
             if (f.serverId.equals(serverId) && f.path.equals(path)) {
@@ -287,6 +444,7 @@ final class Store implements Server.HostKeys {
         static final String DONE = "done", FAILED = "failed", CANCELLED = "cancelled",
                 INTERRUPTED = "interrupted", QUEUED = "queued", RUNNING = "running";
         String id = "", title = "", server = "", name = "", status = DONE, error = "";
+        String kind = "", serverId = "", path = "", destination = "";
         int count = 1;
         int fileCount;
         final List<String> files = new ArrayList<>();
@@ -320,6 +478,10 @@ final class Store implements Server.HostKeys {
                 r.name = o.optString("name");
                 r.status = o.optString("status", Rec.DONE);
                 r.error = o.optString("error");
+                r.kind = o.optString("kind");
+                r.serverId = o.optString("serverId");
+                r.path = o.optString("path");
+                r.destination = o.optString("destination");
                 r.count = o.optInt("count", 1);
                 r.fileCount = o.optInt("fileCount");
                 JSONArray files = o.optJSONArray("files");
@@ -332,7 +494,7 @@ final class Store implements Server.HostKeys {
                 out.add(r);
             }
         } catch (JSONException e) {
-            android.util.Log.w("Ferry", "Could not read transfer records", e);
+            Diagnostics.event("TRANSFER_RECORDS_INVALID");
         }
         return out;
     }
@@ -348,6 +510,10 @@ final class Store implements Server.HostKeys {
                 o.put("name", x.name);
                 o.put("status", x.status);
                 o.put("error", x.error);
+                o.put("kind", x.kind);
+                o.put("serverId", x.serverId);
+                o.put("path", x.path);
+                o.put("destination", x.destination);
                 o.put("count", x.count);
                 if (x.fileCount > 0) {
                     o.put("fileCount", x.fileCount);
@@ -376,7 +542,7 @@ final class Store implements Server.HostKeys {
         List<Rec> work = readRecords(WORK);
         work.removeIf(x -> x.id.equals(r.id));
         List<Rec> all = history();
-        all.add(0, r);
+        if (Privacy.recordHistory(context)) all.add(0, r);
         historyRevision++;
         return sp.edit().putString(WORK, encodeRecords(work))
                 .putString(HISTORY, encodeRecords(capped(all))).commit();
@@ -407,7 +573,29 @@ final class Store implements Server.HostKeys {
         sp.edit().remove(HISTORY).apply();
     }
 
-    // ---- host keys (trust on first use) ----
+    synchronized boolean claimTransferRetry(String id, Rec replacement) {
+        if (replacement == null || replacement.id.isEmpty() || replacement.id.equals(id)
+                || !Rec.QUEUED.equals(replacement.status)) return false;
+        List<Rec> all = history();
+        List<Rec> work = readRecords(WORK);
+        for (Rec r : work) if (r.id.equals(replacement.id)) return false;
+        for (Rec r : all) if (r.id.equals(replacement.id)) return false;
+        for (Rec r : all) {
+            if (!r.id.equals(id) || !"download".equals(r.kind)
+                    || (!Rec.FAILED.equals(r.status) && !Rec.INTERRUPTED.equals(r.status))) continue;
+            if (!r.kind.equals(replacement.kind) || !r.serverId.equals(replacement.serverId)
+                    || !r.path.equals(replacement.path) || !r.destination.equals(replacement.destination)) return false;
+            r.kind = ""; r.serverId = ""; r.path = ""; r.destination = "";
+            work.add(replacement);
+            if (!sp.edit().putString(HISTORY, encodeRecords(all))
+                    .putString(WORK, encodeRecords(work)).commit()) return false;
+            historyRevision++;
+            return true;
+        }
+        return false;
+    }
+
+    // ---- verified host keys ----
 
     @Override
     public synchronized String get(String hostPort) {
@@ -416,7 +604,17 @@ final class Store implements Server.HostKeys {
 
     @Override
     public synchronized void put(String hostPort, String fingerprint) {
-        sp.edit().putString("hk:" + hostPort, fingerprint).apply();
+        if (!sp.edit().putString("hk:" + hostPort, fingerprint).commit())
+            throw new IllegalStateException("호스트 키를 안전하게 저장하지 못했어요.");
+    }
+
+    @Override public boolean confirm(String hostPort, String fingerprint) {
+        return SecurityPrompts.confirmHost(hostPort, fingerprint);
+    }
+
+    @Override public String[] challenge(String hostPort, String name, String instruction,
+                                        String[] prompts, boolean[] echo) {
+        return SecurityPrompts.challenge(hostPort, name, instruction, prompts, echo);
     }
 
     synchronized boolean replaceHost(String hostPort, String expected, String offered) {

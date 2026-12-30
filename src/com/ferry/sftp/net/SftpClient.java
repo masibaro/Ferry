@@ -21,12 +21,16 @@ import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public class SftpClient extends RemoteClient {
     private final Server cfg;
     private final Server.HostKeys hostKeys;
+    private final Object connectionLock = new Object();
+    private final Object sessionLock = new Object();
+    private final AtomicInteger generation = new AtomicInteger();
     private JSch jsch;
-    private Session session;
+    private volatile Session session, connectingSession;
 
     public SftpClient(Server cfg, Server.HostKeys hostKeys) {
         this.cfg = cfg;
@@ -34,10 +38,16 @@ public class SftpClient extends RemoteClient {
     }
 
     @Override
-    public synchronized void connect() throws IOException {
+    public void connect() throws IOException {
+        synchronized (connectionLock) { connectLocked(); }
+    }
+
+    private void connectLocked() throws IOException {
         if (isConnected()) return;
         close();
         PinnedKeys pins = new PinnedKeys();
+        pins.attempt = generation.get();
+        Session connecting = null;
         try {
             jsch = new JSch();
             if (cfg.useKey) {
@@ -45,23 +55,43 @@ public class SftpClient extends RemoteClient {
                 jsch.addIdentity("key", cfg.keyText.trim().concat("\n").getBytes(StandardCharsets.UTF_8), null, pass);
             }
             Session s = jsch.getSession(cfg.user, cfg.host, cfg.port);
+            connecting = s;
+            synchronized (sessionLock) {
+                if (pins.attempt != generation.get()) throw new IOException("접속이 취소되었어요.");
+                connectingSession = s;
+            }
             final String secret = cfg.password;
-            s.setUserInfo(new KbdUserInfo(secret));
+            s.setUserInfo(new KbdUserInfo(secret, cfg.host + ":" + cfg.port, hostKeys));
             if (!cfg.useKey) s.setPassword(secret);
             s.setHostKeyRepository(pins);
             s.setConfig("StrictHostKeyChecking", "yes");
             s.setConfig("PreferredAuthentications",
                     cfg.useKey ? "publickey,keyboard-interactive,password" : "password,keyboard-interactive,publickey");
-            // Keep legacy ssh-rsa servers reachable alongside the modern defaults.
-            s.setConfig("server_host_key", JSch.getConfig("server_host_key") + ",ssh-rsa");
-            s.setConfig("PubkeyAcceptedAlgorithms", JSch.getConfig("PubkeyAcceptedAlgorithms") + ",ssh-rsa");
+            if (cfg.legacySshRsa) {
+                s.setConfig("server_host_key", JSch.getConfig("server_host_key") + ",ssh-rsa");
+                s.setConfig("PubkeyAcceptedAlgorithms", JSch.getConfig("PubkeyAcceptedAlgorithms") + ",ssh-rsa");
+            }
             s.setServerAliveInterval(15000);
-            s.setTimeout(30000);
-            s.connect(15000);
-            session = s;
+            s.setTimeout(cfg.readTimeoutMillis());
+            s.connect(cfg.connectTimeoutMillis());
+            synchronized (sessionLock) {
+                if (pins.attempt != generation.get()) throw new IOException("접속이 취소되었어요.");
+                session = s;
+            }
         } catch (JSchException e) {
-            if (pins.change != null) throw pins.change;
+            if (connecting != null) connecting.disconnect();
+            if (pins.failure != null) throw pins.failure;
             throw wrap(e);
+        } catch (RuntimeException e) {
+            if (connecting != null) connecting.disconnect();
+            throw new IOException("SSH 연결 설정을 적용하지 못했어요", e);
+        } catch (IOException e) {
+            if (connecting != null) connecting.disconnect();
+            throw e;
+        } finally {
+            synchronized (sessionLock) {
+                if (connectingSession == connecting) connectingSession = null;
+            }
         }
     }
 
@@ -76,25 +106,53 @@ public class SftpClient extends RemoteClient {
         }
     }
 
+    public static final class HostKeyUnconfirmed extends IOException {
+        public final String endpoint, offered;
+
+        HostKeyUnconfirmed(String endpoint, String offered) {
+            super("처음 연결하는 서버의 호스트 키를 확인하지 않아 접속을 취소했어요. "
+                    + "앱 화면에서 다시 연결해 지문을 확인하세요. 인증 정보는 보내지 않았어요.");
+            this.endpoint = endpoint;
+            this.offered = offered;
+        }
+    }
+
     private final class PinnedKeys implements HostKeyRepository {
-        private HostKeyChanged change;
-        private String sessionPin;
+        private IOException failure;
+        private int attempt;
 
         @Override public int check(String host, byte[] key) {
             try {
+                if (attempt != generation.get()) {
+                    failure = new IOException("접속이 취소되었어요.");
+                    return CHANGED;
+                }
                 HostKey hk = new HostKey(host, key);
                 String fingerprint = hk.getType() + " SHA256:" + Base64.getEncoder().withoutPadding()
                         .encodeToString(MessageDigest.getInstance("SHA-256").digest(key));
                 String endpoint = cfg.host + ":" + cfg.port;
                 if (hostKeys == null) {
-                    if (sessionPin == null) sessionPin = fingerprint;
-                    return sessionPin.equals(fingerprint) ? OK : CHANGED;
+                    failure = new HostKeyUnconfirmed(endpoint, fingerprint);
+                    return CHANGED;
                 }
+                String known;
                 synchronized (hostKeys) {
-                    String known = hostKeys.get(endpoint);
+                    known = hostKeys.get(endpoint);
+                }
+                if (known == null && !hostKeys.confirm(endpoint, fingerprint)) {
+                    failure = new HostKeyUnconfirmed(endpoint, fingerprint);
+                    return CHANGED;
+                }
+                // Never hold the store monitor while a foreground user is deciding.
+                synchronized (hostKeys) {
+                    if (attempt != generation.get()) {
+                        failure = new IOException("접속이 취소되었어요.");
+                        return CHANGED;
+                    }
+                    known = hostKeys.get(endpoint);
                     if (known != null && !known.equals(fingerprint)
                             && !known.equals(hk.getType() + " " + hk.getFingerPrint(jsch))) {
-                        change = new HostKeyChanged(endpoint, known, fingerprint);
+                        failure = new HostKeyChanged(endpoint, known, fingerprint);
                         return CHANGED;
                     }
                     if (!fingerprint.equals(known)) hostKeys.put(endpoint, fingerprint);
@@ -114,15 +172,18 @@ public class SftpClient extends RemoteClient {
     }
 
     @Override
-    public synchronized boolean isConnected() {
-        return session != null && session.isConnected();
+    public boolean isConnected() {
+        Session current = session;
+        return current != null && current.isConnected();
     }
 
-    private synchronized ChannelSftp channel() throws IOException {
+    private ChannelSftp channel() throws IOException {
         if (!isConnected()) connect();
+        Session current = session;
+        if (current == null) throw new IOException("접속이 취소되었어요.");
         try {
-            ChannelSftp c = (ChannelSftp) session.openChannel("sftp");
-            c.connect(15000);
+            ChannelSftp c = (ChannelSftp) current.openChannel("sftp");
+            c.connect(cfg.connectTimeoutMillis());
             return c;
         } catch (JSchException e) {
             throw wrap(e);
@@ -250,6 +311,21 @@ public class SftpClient extends RemoteClient {
         }
     }
 
+    @Override public boolean supportsTimestamps() { return true; }
+
+    @Override public void setModificationTime(String path, long millis) throws IOException {
+        long seconds = millis / 1000;
+        if (millis < 0 || seconds > 0xffffffffL) throw new IOException("SFTP 수정 시간 범위를 벗어났어요.");
+        ChannelSftp c = channel();
+        try {
+            c.setMtime(literal(path), (int) seconds);
+        } catch (SftpException e) {
+            throw wrap(e);
+        } finally {
+            done(c);
+        }
+    }
+
     @Override
     public void deleteFile(String path) throws IOException {
         ChannelSftp c = channel();
@@ -323,21 +399,38 @@ public class SftpClient extends RemoteClient {
     }
 
     @Override
-    public synchronized void close() {
-        if (session != null) {
-            session.disconnect();
+    public void close() {
+        Session current, pending;
+        synchronized (sessionLock) {
+            generation.incrementAndGet();
+            current = session; pending = connectingSession;
             session = null;
+            connectingSession = null;
         }
+        if (current != null) current.disconnect();
+        if (pending != null && pending != current) pending.disconnect();
     }
 
     private static class KbdUserInfo implements UserInfo, UIKeyboardInteractive {
         private final String secret;
+        private final String endpoint;
+        private final Server.HostKeys interaction;
+        private boolean passwordRequested;
+        private int challengeRounds;
 
-        KbdUserInfo(String secret) { this.secret = secret; }
+        KbdUserInfo(String secret, String endpoint, Server.HostKeys interaction) {
+            this.secret = secret;
+            this.endpoint = endpoint;
+            this.interaction = interaction;
+        }
 
         @Override public String getPassphrase() { return null; }
         @Override public String getPassword() { return secret; }
-        @Override public boolean promptPassword(String message) { return true; }
+        @Override public boolean promptPassword(String message) {
+            if (passwordRequested || secret.isEmpty()) return false;
+            passwordRequested = true;
+            return true;
+        }
         @Override public boolean promptPassphrase(String message) { return false; }
         @Override public boolean promptYesNo(String message) { return false; }
         @Override public void showMessage(String message) {}
@@ -345,9 +438,10 @@ public class SftpClient extends RemoteClient {
         @Override
         public String[] promptKeyboardInteractive(String destination, String name, String instruction,
                                                   String[] prompt, boolean[] echo) {
-            String[] r = new String[prompt.length];
-            for (int i = 0; i < r.length; i++) r[i] = secret;
-            return r;
+            if (interaction == null || prompt == null || echo == null || prompt.length != echo.length
+                    || prompt.length > 8 || ++challengeRounds > 5) return null;
+            if (prompt.length == 0) return new String[0];
+            return interaction.challenge(endpoint, name, instruction, prompt, echo);
         }
     }
 }

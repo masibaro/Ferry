@@ -1,26 +1,39 @@
 package com.ferry.sftp;
 
 import android.app.Activity;
+import android.content.Intent;
 import android.content.res.Configuration;
+import android.net.Uri;
 import android.os.Bundle;
+import android.text.Editable;
+import android.text.InputType;
 import android.text.TextUtils;
+import android.text.TextWatcher;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.FrameLayout;
+import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
 import java.util.Collections;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
+import java.io.IOException;
+import java.io.OutputStream;
 
 /** Active and pending transfers, and results from previous attempts. */
 public class HistoryActivity extends Activity {
+    private static final int REQ_EXPORT = 81;
     private LinearLayout activeList, pendingList, historyList;
     private ActiveCard activeCard;
     private List<Transfers.Task> pending = Collections.emptyList();
     private long historyRevision = -1;
+    private String query = "", statusFilter = "", kindFilter = "";
+    private byte[] pendingExport;
     private final Runnable refresh = new Runnable() {
         @Override
         public void run() {
@@ -33,6 +46,11 @@ public class HistoryActivity extends Activity {
     protected void onCreate(Bundle b) {
         super.onCreate(b);
         Ui.window(this);
+        if (b != null) {
+            query = b.getString("query", "");
+            statusFilter = b.getString("status", "");
+            kindFilter = b.getString("kind", "");
+        }
         build();
     }
 
@@ -56,6 +74,14 @@ public class HistoryActivity extends Activity {
         render();
     }
 
+    @Override
+    protected void onSaveInstanceState(Bundle state) {
+        super.onSaveInstanceState(state);
+        state.putString("query", query);
+        state.putString("status", statusFilter);
+        state.putString("kind", kindFilter);
+    }
+
     private void build() {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -67,12 +93,29 @@ public class HistoryActivity extends Activity {
         TextView title = Ui.text(this, "전송 관리", 19, Ui.TEXT, true);
         title.setPadding(Ui.dp(4), 0, 0, 0);
         bar.addView(title, Ui.weight(1));
+        bar.addView(Ui.iconButton(this, R.drawable.ic_sort, Ui.TEXT, "전송 기록 필터", v -> filters()));
+        bar.addView(Ui.iconButton(this, R.drawable.ic_download, Ui.TEXT, "표시한 전송 기록 내보내기", v -> export()));
         bar.addView(Ui.iconButton(this, R.drawable.ic_delete, Ui.SUB, "전송 기록 지우기", v ->
                 Ui.confirm(this, "기록 삭제", "전송 기록을 모두 지울까요?", "삭제", true, () -> {
                     Transfers.clearHistory(this);
                     render();
                 })));
         root.addView(bar);
+        EditText search = Ui.field(this, "이름 · 파일 · 서버 · 원본/대상 경로 검색", InputType.TYPE_CLASS_TEXT);
+        search.setSingleLine(true);
+        search.setText(query);
+        search.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
+            @Override public void onTextChanged(CharSequence s, int a, int b, int c) {}
+            @Override public void afterTextChanged(Editable s) {
+                query = s.toString();
+                historyRevision = -1;
+                render();
+            }
+        });
+        LinearLayout.LayoutParams searchParams = Ui.lp(-1, -2);
+        searchParams.setMargins(Ui.dp(16), 0, Ui.dp(16), Ui.dp(8));
+        root.addView(search, searchParams);
 
         ScrollView sv = new ScrollView(this);
         sv.setOverScrollMode(View.OVER_SCROLL_NEVER);
@@ -115,10 +158,11 @@ public class HistoryActivity extends Activity {
         if (revision != historyRevision) {
             historyRevision = revision;
             historyList.removeAllViews();
-            historyList.addView(section("전송 기록"));
-            List<Store.Rec> recs = store.history();
+            List<Store.Rec> recs = filteredHistory();
+            historyList.addView(section("전송 기록 · " + recs.size() + "개"
+                    + (statusFilter.isEmpty() && kindFilter.isEmpty() ? "" : " · 필터 적용")));
             if (recs.isEmpty()) {
-                TextView e = Ui.text(this, "아직 전송 기록이 없어요", 15, Ui.SUB, false);
+                TextView e = Ui.text(this, "표시할 전송 기록이 없어요", 15, Ui.SUB, false);
                 e.setGravity(Gravity.CENTER);
                 e.setPadding(0, Ui.dp(28), 0, Ui.dp(24));
                 historyList.addView(e, new LinearLayout.LayoutParams(-1, -2));
@@ -126,6 +170,97 @@ public class HistoryActivity extends Activity {
                 for (Store.Rec r : recs) historyList.addView(row(r), card());
             }
         }
+    }
+
+    private List<Store.Rec> filteredHistory() {
+        List<Store.Rec> out = new ArrayList<>();
+        String needle = query.trim().toLowerCase(Locale.ROOT);
+        for (Store.Rec record : Store.get(this).history()) {
+            if (!statusFilter.isEmpty() && !statusFilter.equals(record.status)) continue;
+            if (!kindFilter.isEmpty() && !kindFilter.equals(record.kind)) continue;
+            String text = record.title + "\n" + record.name + "\n" + record.server + "\n" + record.path
+                    + "\n" + record.destination + "\n" + record.error + "\n" + String.join("\n", record.files);
+            if (!needle.isEmpty() && !text.toLowerCase(Locale.ROOT).contains(needle)) continue;
+            out.add(record);
+        }
+        return out;
+    }
+
+    private void filters() {
+        Ui.Sheet sheet = new Ui.Sheet(this, "전송 기록 필터", "검색어와 함께 적용돼요. 내보내기도 같은 필터를 사용해요.");
+        sheet.item(R.drawable.ic_select, "모든 상태 · 작업", false, () -> {
+            statusFilter = kindFilter = "";
+            historyRevision = -1;
+            render();
+        });
+        String[] states = {Store.Rec.DONE, Store.Rec.FAILED, Store.Rec.INTERRUPTED, Store.Rec.CANCELLED};
+        String[] labels = {"완료", "실패", "중단됨", "취소됨"};
+        for (int i = 0; i < states.length; i++) {
+            String state = states[i], label = labels[i];
+            sheet.item(R.drawable.ic_history, (state.equals(statusFilter) ? "✓ " : "") + label, false, () -> {
+                statusFilter = state.equals(statusFilter) ? "" : state;
+                historyRevision = -1;
+                render();
+            });
+        }
+        sheet.divider();
+        java.util.Set<String> kinds = new java.util.LinkedHashSet<>();
+        for (Store.Rec record : Store.get(this).history()) if (!record.kind.isEmpty()) kinds.add(record.kind);
+        for (String kind : kinds) {
+            sheet.item(R.drawable.ic_file, (kind.equals(kindFilter) ? "✓ " : "") + kind, false, () -> {
+                kindFilter = kind.equals(kindFilter) ? "" : kind;
+                historyRevision = -1;
+                render();
+            });
+        }
+        sheet.show();
+    }
+
+    private void export() {
+        List<String[]> rows = new ArrayList<>();
+        rows.add(new String[]{"상태", "작업 종류", "제목", "서버", "이름", "시각(ms)", "소요 시간(ms)", "항목 수",
+                "바이트", "원본 경로", "대상 경로", "오류", "처리된 파일"});
+        for (Store.Rec record : filteredHistory()) {
+            rows.add(new String[]{record.status, record.kind, record.title, record.server, record.name,
+                    Long.toString(record.time), Long.toString(record.duration), Integer.toString(record.count),
+                    Long.toString(record.bytes), record.path, LocalDestination.label(record.destination), record.error,
+                    String.join("\n", record.files)});
+        }
+        if (rows.size() == 1) {
+            Ui.toast(this, "내보낼 기록이 없어요");
+            return;
+        }
+        pendingExport = HistoryExport.csv(rows);
+        try {
+            startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                    .setType("text/csv").putExtra(Intent.EXTRA_TITLE, "Ferry-history.csv"), REQ_EXPORT);
+        } catch (RuntimeException error) {
+            pendingExport = null;
+            Ui.toast(this, "내보내기 파일 선택기를 열 수 없어요: " + error.getMessage());
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request, result, data);
+        if (request != REQ_EXPORT) return;
+        byte[] bytes = pendingExport;
+        pendingExport = null;
+        if (result != RESULT_OK || data == null || data.getData() == null) return;
+        if (bytes == null) {
+            Ui.toast(this, "화면이 다시 만들어져 내보내기를 다시 시작해야 해요");
+            return;
+        }
+        Uri uri = data.getData();
+        App.io(() -> {
+            try (OutputStream out = getContentResolver().openOutputStream(uri, "wt")) {
+                if (out == null) throw new IOException("내보내기 파일을 열 수 없어요");
+                out.write(bytes);
+                App.ui(() -> Ui.toast(this, "표시한 기록을 CSV로 저장했어요"));
+            } catch (IOException | RuntimeException error) {
+                App.ui(() -> Ui.toast(this, "기록을 저장하지 못했어요: " + error.getMessage()));
+            }
+        });
     }
 
     private LinearLayout column() {
@@ -154,6 +289,7 @@ public class HistoryActivity extends Activity {
         final TextView warning = Ui.text(HistoryActivity.this, "", 12, Ui.DANGER, false);
         final ProgressBar progress = new ProgressBar(HistoryActivity.this, null, android.R.attr.progressBarStyleHorizontal);
         final View cancel;
+        final TextView pause;
 
         ActiveCard(Transfers.Task task) {
             this.task = task;
@@ -173,6 +309,12 @@ public class HistoryActivity extends Activity {
                 update();
             });
             top.addView(cancel);
+            pause = Ui.button(HistoryActivity.this, "", false, v -> {
+                if (task.paused) Transfers.resume(task);
+                else Transfers.pause(task);
+                update();
+            });
+            top.addView(pause);
             box.addView(top);
 
             progress.getProgressDrawable().setTint(Ui.ACCENT);
@@ -190,6 +332,8 @@ public class HistoryActivity extends Activity {
             warning.setText(task.warning);
             warning.setVisibility(task.warning.isEmpty() ? View.GONE : View.VISIBLE);
             cancel.setEnabled(!task.cancel);
+            pause.setText(task.paused ? "계속" : "일시정지");
+            pause.setEnabled(!task.cancel);
             int p = task.permille();
             progress.setIndeterminate(p < 0);
             if (p >= 0) progress.setProgress(p);
@@ -239,6 +383,10 @@ public class HistoryActivity extends Activity {
         String meta = r.server + "  ·  " + Ui.date(r.time);
         if (r.bytes > 0) meta += "  ·  " + Ui.size(r.bytes);
         col.addView(Ui.ellipsized(Ui.text(this, meta, 12, Ui.SUB, false), TextUtils.TruncateAt.END));
+        if (!r.path.isEmpty()) col.addView(Ui.ellipsized(Ui.text(this, "원본: " + r.path, 12, Ui.SUB, false),
+                TextUtils.TruncateAt.MIDDLE));
+        if (!r.destination.isEmpty()) col.addView(Ui.ellipsized(Ui.text(this,
+                "대상: " + LocalDestination.label(r.destination), 12, Ui.SUB, false), TextUtils.TruncateAt.MIDDLE));
         if (problem && !r.error.isEmpty()) {
             col.addView(Ui.space(this, 3));
             TextView err = Ui.text(this, r.error, 12, Ui.DANGER, false);
@@ -249,24 +397,38 @@ public class HistoryActivity extends Activity {
         if (!r.files.isEmpty()) {
             col.addView(Ui.space(this, 4));
             col.addView(Ui.text(this, "파일 " + r.fileCount + "개 · 목록 보기", 12, Ui.ACCENT, true));
-            row.setFocusable(true);
-            row.setOnClickListener(v -> {
-                String title = "처리된 파일 " + r.fileCount + "개";
-                if (r.fileCount > r.files.size()) title += " · 처음 " + r.files.size() + "개 표시";
-                new android.app.AlertDialog.Builder(this).setTitle(title)
-                        .setAdapter(new android.widget.ArrayAdapter<>(this, android.R.layout.simple_list_item_1, r.files), null)
-                        .setPositiveButton("닫기", null).show();
-            });
         }
+        row.setFocusable(true);
+        row.setOnClickListener(v -> detail(r));
         row.addView(col, cp);
-        if (failed && Transfers.canRetry(r.id)) {
+        if ((failed || interrupted) && Transfers.canRetry(this, r.id)) {
             row.addView(Ui.button(this, "다시 시도", false, v ->
-                    Ui.confirm(this, "전송 다시 시도", "실패한 작업을 처음부터 다시 시도할까요?", "다시 시도", false, () -> {
-                        if (!Transfers.retry(r.id)) Ui.toast(this, "이 작업은 다시 시도할 수 없어요.");
+                    Ui.confirm(this, "전송 다시 시도", "안전한 다운로드는 원본을 확인한 뒤 부분 파일에서 이어받아요.\n이동·삭제는 자동 재시도하지 않아요.",
+                            "다시 시도", false, () -> {
+                        if (!Transfers.retry(this, r.id)) Ui.toast(this, "이 작업은 다시 시도할 수 없어요.");
                         historyRevision = -1;
                         render();
                     })));
         }
         return row;
+    }
+
+    private void detail(Store.Rec record) {
+        LinearLayout box = column();
+        box.setPadding(Ui.dp(20), Ui.dp(16), Ui.dp(20), Ui.dp(16));
+        TextView text = Ui.text(this, record.title + " · " + record.status + "\n" + record.server
+                + "\n원본: " + (record.path.isEmpty() ? "-" : record.path)
+                + "\n대상: " + (record.destination.isEmpty() ? "-" : LocalDestination.label(record.destination))
+                + "\n소요 시간: " + (record.duration / 1000) + "초"
+                + "\n처리된 파일: " + record.fileCount + "개"
+                + (record.fileCount > record.files.size() ? " · 처음 " + record.files.size() + "개 표시" : "")
+                + (record.error.isEmpty() ? "" : "\n\n" + record.error)
+                + (record.files.isEmpty() ? "" : "\n\n" + String.join("\n", record.files)), 14, Ui.TEXT, false);
+        text.setTextIsSelectable(true);
+        box.addView(text);
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(box);
+        new android.app.AlertDialog.Builder(this).setTitle(record.name.isEmpty() ? record.title : record.name)
+                .setView(scroll).setPositiveButton("닫기", null).show();
     }
 }

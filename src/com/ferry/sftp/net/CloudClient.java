@@ -4,6 +4,8 @@ import org.json.JSONObject;
 
 import java.io.IOException;
 import java.net.HttpURLConnection;
+import java.io.FilterInputStream;
+import java.io.InputStream;
 
 /** Shared OAuth2 refresh-token handling for the cloud-storage clients. */
 abstract class CloudClient extends RemoteClient {
@@ -19,7 +21,7 @@ abstract class CloudClient extends RemoteClient {
         this.refreshToken = refreshToken;
     }
 
-    @Override public void connect() throws IOException {
+    @Override public synchronized void connect() throws IOException {
         if (refreshToken == null || refreshToken.isEmpty()) {
             throw new IOException("계정이 연결되지 않았어요. 서버 편집에서 '계정 연결'을 눌러 주세요");
         }
@@ -41,7 +43,7 @@ abstract class CloudClient extends RemoteClient {
         }
     }
 
-    @Override public boolean isConnected() {
+    @Override public synchronized boolean isConnected() {
         return accessToken != null && System.currentTimeMillis() < expiresAt;
     }
 
@@ -56,7 +58,64 @@ abstract class CloudClient extends RemoteClient {
         return c;
     }
 
-    @Override public void close() {
+    protected String request(String url, String method, byte[] body, String contentType, boolean safe) throws IOException {
+        for (int attempt = 0; ; attempt++) {
+            HttpURLConnection connection = authed(url, method);
+            if (contentType != null) connection.setRequestProperty("Content-Type", contentType);
+            try {
+                return Http.send(connection, body);
+            } catch (Http.StatusException error) {
+                if (!safe || attempt >= 2) throw error;
+                if (error.code == 401) {
+                    synchronized (this) { accessToken = null; }
+                } else if (error.code == 429 || error.code == 503) {
+                    try {
+                        Thread.sleep(Math.min(5000, Math.max(error.retryAfterMillis, 500L << attempt)));
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                        throw new IOException("클라우드 요청이 취소됐어요", interrupted);
+                    }
+                } else throw error;
+            }
+        }
+    }
+
+    protected static InputStream responseStream(HttpURLConnection connection, long offset) throws IOException {
+        int status;
+        try {
+            status = connection.getResponseCode();
+        } catch (IOException error) {
+            connection.disconnect();
+            throw error;
+        }
+        String range = connection.getHeaderField("Content-Range");
+        if (status == 206
+                && (range == null || !range.startsWith("bytes " + offset + "-"))) {
+            connection.disconnect();
+            throw new IOException("서버가 요청한 이어받기 위치와 다른 범위를 반환했어요");
+        }
+        InputStream source;
+        try {
+            source = connection.getInputStream();
+        } catch (IOException error) {
+            connection.disconnect();
+            throw error;
+        }
+        try {
+            if (status == 200 && offset > 0) DropboxClient.skip(source, offset);
+            return new FilterInputStream(source) {
+                @Override public void close() throws IOException {
+                    try { super.close(); } finally { connection.disconnect(); }
+                }
+            };
+        } catch (IOException error) {
+            try { source.close(); } catch (IOException cleanup) { error.addSuppressed(cleanup); }
+            connection.disconnect();
+            throw error;
+        }
+    }
+
+    @Override public synchronized void close() {
         accessToken = null;
     }
 

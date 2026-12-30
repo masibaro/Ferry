@@ -9,12 +9,9 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.PushbackInputStream;
 import java.net.HttpURLConnection;
-import java.text.ParseException;
-import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
-import java.util.TimeZone;
 
 public class DropboxClient extends CloudClient {
     static final int CHUNK = 8 << 20;
@@ -35,9 +32,8 @@ public class DropboxClient extends CloudClient {
     }
 
     private JSONObject rpc(String endpoint, JSONObject arg) throws IOException {
-        HttpURLConnection c = authed(api + endpoint, "POST");
-        c.setRequestProperty("Content-Type", "application/json");
-        return Http.json(Http.send(c, Http.bytes(arg.toString())));
+        boolean safe = endpoint.startsWith("/2/files/list_folder") || endpoint.equals("/2/files/get_metadata");
+        return Http.json(request(api + endpoint, "POST", Http.bytes(arg.toString()), "application/json", safe));
     }
 
     private static String argHeader(JSONObject o) {
@@ -55,20 +51,11 @@ public class DropboxClient extends CloudClient {
         return e.code == 409 && e.body != null && e.body.contains("not_found");
     }
 
-    private static RemoteEntry entry(JSONObject o) {
+    private static RemoteEntry entry(JSONObject o) throws IOException {
         boolean dir = "folder".equals(o.optString(".tag"));
         RemoteEntry e = new RemoteEntry(o.optString("name"), o.optString("path_display"), dir);
         e.size = o.optLong("size");
-        String when = o.optString("server_modified");
-        if (!when.isEmpty()) {
-            try {
-                SimpleDateFormat f = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US);
-                f.setTimeZone(TimeZone.getTimeZone("UTC"));
-                e.mtime = f.parse(when).getTime() / 1000;
-            } catch (ParseException ignored) {
-                e.mtime = 0;
-            }
-        }
+        e.mtime = CloudDates.millis(o.optString("server_modified"));
         return e;
     }
 
@@ -143,9 +130,7 @@ public class DropboxClient extends CloudClient {
         if (offset > 0) c.setRequestProperty("Range", "bytes=" + offset + "-");
         int code = c.getResponseCode();
         if (code == 200 || code == 206) {
-            InputStream in = c.getInputStream();
-            if (code == 200 && offset > 0) skip(in, offset);
-            return in;
+            return responseStream(c, offset);
         }
         String body = Http.readAll(c.getErrorStream());
         c.disconnect();
@@ -156,7 +141,7 @@ public class DropboxClient extends CloudClient {
         while (n > 0) {
             long s = in.skip(n);
             if (s <= 0) {
-                if (in.read() < 0) return;
+                if (in.read() < 0) throw new java.io.EOFException("이어받을 위치보다 파일이 짧아요");
                 s = 1;
             }
             n -= s;

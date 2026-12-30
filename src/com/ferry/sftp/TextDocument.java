@@ -14,6 +14,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.Arrays;
+import java.util.function.BooleanSupplier;
 
 final class TextDocument {
     static final int EDIT_LIMIT = 2 * 1024 * 1024;
@@ -91,6 +92,25 @@ final class TextDocument {
     }
 
     TextDocument save(RemoteClient client, String path, String text) throws IOException {
+        return save(client, path, text, null, n -> true, () -> false);
+    }
+
+    TextDocument save(RemoteClient client, String path, String text, String destination,
+            RemoteClient.Progress progress, BooleanSupplier cancelled) throws IOException {
+        byte[] data = encode(text);
+        RemoteEntry target = client.stat(path);
+        if (target == null || target.dir || target.link || target.size > EDIT_LIMIT) throw changed();
+        String output = destination == null ? path : destination;
+        if (destination != null) {
+            verifyOriginal(client, path, cancelled);
+            if (client.stat(output) != null) throw new IOException("다른 이름으로 저장할 파일이 이미 있어요");
+        }
+        RemoteClient.uploadEntry(new ByteArrayInputStream(data), client, output, destination == null ? target : null, progress,
+                original -> verifyOriginal(client, path, cancelled));
+        return new TextDocument(charset, data, bom.length, "\n".equals(newline) ? text : text.replace("\n", newline));
+    }
+
+    byte[] encode(String text) throws IOException {
         if (text.length() > EDIT_LIMIT) throw new IOException("편집한 내용이 너무 커요 (2MiB 이하)");
         String content = "\n".equals(newline) ? text : text.replace("\n", newline);
         ByteBuffer encoded;
@@ -102,19 +122,16 @@ final class TextDocument {
         if (encoded.remaining() + bom.length > EDIT_LIMIT) throw new IOException("편집한 내용이 너무 커요 (2MiB 이하)");
         byte[] data = Arrays.copyOf(bom, bom.length + encoded.remaining());
         encoded.get(data, bom.length, encoded.remaining());
-        RemoteEntry target = client.stat(path);
-        if (target == null || target.dir || target.link || target.size > EDIT_LIMIT) throw changed();
-        RemoteClient.uploadEntry(new ByteArrayInputStream(data), client, path, target, n -> true,
-                original -> verifyOriginal(client, original));
-        return new TextDocument(charset, data, bom.length, content);
+        return data;
     }
 
-    private void verifyOriginal(RemoteClient client, String path) throws IOException {
+    private void verifyOriginal(RemoteClient client, String path, BooleanSupplier cancelled) throws IOException {
         MessageDigest current = digest();
         int total = 0;
         try (InputStream input = client.open(path, 0)) {
             byte[] buffer = new byte[8192];
             for (int n; (n = input.read(buffer)) != -1;) {
+                if (cancelled.getAsBoolean()) throw new RemoteClient.Cancelled();
                 total += n;
                 if (total > EDIT_LIMIT) throw changed();
                 current.update(buffer, 0, n);

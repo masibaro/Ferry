@@ -20,7 +20,7 @@ import java.lang.reflect.Method;
 import java.util.List;
 
 @RunWith(RobolectricTestRunner.class)
-@Config(sdk=34, manifest="/root/ferry/AndroidManifest.xml", resourceDir="/root/ferry/res")
+@Config(sdk=34, manifest="AndroidManifest.xml", resourceDir="res")
 public class PdfPagerTest {
     static Object get(Object o, String n) throws Exception { Field f = PdfActivity.class.getDeclaredField(n); f.setAccessible(true); return f.get(o); }
 

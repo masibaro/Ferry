@@ -7,6 +7,7 @@ import android.util.Log;
 
 import com.ferry.sftp.net.RemoteClient;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -26,7 +27,8 @@ final class Transfers {
         final String name;
         volatile String current = "";
         volatile long done, total;
-        volatile boolean cancel;
+        volatile boolean cancel, paused, interrupted;
+        private volatile boolean waitingForResume;
         volatile int idx, count;
         volatile String warning = "";
         String historyName = "";
@@ -34,6 +36,7 @@ final class Transfers {
         private long started, sampledAt, sampledBytes;
         private double bytesPerSecond;
         private Body retry;
+        private String kind = "", serverId = "", path = "", destination = "";
         private final FileBatch completed = new FileBatch(Store.TRANSFER_FILE_LIMIT);
 
         static final class FileBatch {
@@ -63,6 +66,10 @@ final class Transfers {
             title = job.title;
             server = job.server;
             name = job.name;
+            kind = job.kind;
+            serverId = job.serverId;
+            path = job.path;
+            destination = job.destination;
         }
 
         /**
@@ -71,6 +78,63 @@ final class Transfers {
          */
         void retryWith(Body safeRetry) {
             retry = safeRetry;
+        }
+
+        /** Cooperate with pause/cancel before work or publication, never after irreversible commit. */
+        synchronized void checkpoint() throws RemoteClient.Cancelled {
+            try {
+                while (paused && !cancel) {
+                    waitingForResume = true;
+                    wait();
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new RemoteClient.Cancelled();
+            } finally {
+                waitingForResume = false;
+            }
+            if (cancel) throw new RemoteClient.Cancelled();
+        }
+
+        /** Do not pause in a zero-byte guard: the previous destination may already be backed up. */
+        boolean progress(long delta) {
+            if (delta <= 0) return !cancel;
+            try {
+                checkpoint();
+                done += delta;
+                return true;
+            } catch (RemoteClient.Cancelled e) {
+                return false;
+            }
+        }
+
+        boolean isPaused() {
+            return paused;
+        }
+
+        void recovery(String kind, String serverId, String path, String destination) throws IOException {
+            Store.Rec marker = record(Store.Rec.RUNNING, "");
+            marker.kind = kind == null ? "" : kind;
+            marker.serverId = serverId == null ? "" : serverId;
+            marker.path = path == null ? "" : path;
+            marker.destination = destination == null ? "" : destination;
+            if (!Store.get(job.app).saveTransfer(marker)) {
+                throw new IOException(JOURNAL_FAILURE);
+            }
+            recoveryFrom(marker);
+        }
+
+        /** Disarm restart before an action whose result cannot be inferred after a crash. */
+        void clearRecovery() throws IOException {
+            retry = null;
+            if (!kind.isEmpty()) recovery("", "", "", "");
+        }
+
+        private void recoveryFrom(Store.Rec r) {
+            kind = r.kind;
+            serverId = r.serverId;
+            path = r.path;
+            destination = r.destination;
         }
 
         String heading() {
@@ -82,6 +146,8 @@ final class Transfers {
             long bytes = done, size = total;
             if (size > 0) sub = join(sub, Ui.size(bytes) + " / " + Ui.size(size));
             else if (bytes > 0) sub = join(sub, Ui.size(bytes));
+            if (cancel) return join(sub, "취소 요청됨");
+            if (paused) return join(sub, waitingForResume ? "일시 중지됨" : "일시 중지 요청됨");
             double rate = sampleRate(bytes, SystemClock.elapsedRealtime());
             if (rate >= 1) {
                 sub = join(sub, Ui.size((long) rate) + "/s");
@@ -90,7 +156,7 @@ final class Transfers {
                     sub = join(sub, "약 " + (seconds >= 60 ? ((seconds - 1) / 60 + 1) + "분" : seconds + "초"));
                 }
             }
-            return cancel ? join(sub, "취소 요청됨") : sub;
+            return sub;
         }
 
         private synchronized double sampleRate(long bytes, long now) {
@@ -127,6 +193,10 @@ final class Transfers {
             r.error = error;
             r.time = System.currentTimeMillis();
             r.duration = started == 0 ? 0 : SystemClock.elapsedRealtime() - started;
+            r.kind = kind;
+            r.serverId = serverId;
+            r.path = path;
+            r.destination = destination;
             return r;
         }
     }
@@ -136,14 +206,24 @@ final class Transfers {
         final String title, server, name;
         final Body body;
         final Runnable after;
+        final String kind, serverId, path, destination;
 
         Job(Context app, String title, String server, String name, Body body, Runnable after) {
+            this(app, title, server, name, body, after, "", "", "", "");
+        }
+
+        Job(Context app, String title, String server, String name, Body body, Runnable after,
+            String kind, String serverId, String path, String destination) {
             this.app = app;
             this.title = title;
             this.server = server;
             this.name = name;
             this.body = body;
             this.after = after;
+            this.kind = kind;
+            this.serverId = serverId;
+            this.path = path;
+            this.destination = destination;
         }
     }
 
@@ -186,11 +266,30 @@ final class Transfers {
         }
     }
 
+    static boolean runRecoverable(Context c, String title, String server, String name,
+                                  String kind, String serverId, String path, String destination,
+                                  Body body, Runnable after) {
+        synchronized (LOCK) {
+            return enqueue(new Job(c.getApplicationContext(), title, server, name, body, after,
+                    kind, serverId, path, destination));
+        }
+    }
+
     private static boolean enqueue(Job job) {
-        Task t = new Task(job);
-        if (!Store.get(job.app).saveTransfer(t.record(Store.Rec.QUEUED, ""))) {
-            finish(t, Store.Rec.FAILED, JOURNAL_FAILURE);
-            warn(job.app, JOURNAL_FAILURE);
+        return enqueue(new Task(job), null);
+    }
+
+    private static boolean enqueue(Task t, String replaceId) {
+        Job job = t.job;
+        Store store = Store.get(job.app);
+        Store.Rec queued = t.record(Store.Rec.QUEUED, "");
+        if (replaceId == null) {
+            if (!store.saveTransfer(queued)) {
+                finish(t, Store.Rec.FAILED, JOURNAL_FAILURE);
+                warn(job.app, JOURNAL_FAILURE);
+                return false;
+            }
+        } else if (!store.claimTransferRetry(replaceId, queued)) {
             return false;
         }
         PENDING.add(t);
@@ -232,6 +331,74 @@ final class Transfers {
         }
     }
 
+    static boolean canRetry(Context c, String id) {
+        synchronized (LOCK) {
+            if (RETRIES.containsKey(id)) return true;
+            for (Store.Rec r : Store.get(c).history()) {
+                if (r.id.equals(id)) return recoverable(r);
+            }
+            return false;
+        }
+    }
+
+    static boolean canRetry(Context c, Store.Rec r) {
+        return recoverable(r) || (Store.Rec.FAILED.equals(r.status) && canRetry(r.id));
+    }
+
+    private static boolean recoverable(Store.Rec r) {
+        return "download".equals(r.kind) && !r.serverId.isEmpty() && !r.path.isEmpty()
+                && !r.destination.isEmpty()
+                && (Store.Rec.FAILED.equals(r.status) || Store.Rec.INTERRUPTED.equals(r.status));
+    }
+
+    static boolean retry(Context c, String id) {
+        if (id == null || id.isEmpty()) return false;
+        Context app = c.getApplicationContext();
+        synchronized (LOCK) {
+            for (Store.Rec r : Store.get(app).history()) {
+                if (!r.id.equals(id)) continue;
+                if (!recoverable(r)) return retry(id);
+                Body body = BrowserActivity.recoverDownload(app, r);
+                if (body == null) return false;
+                Task t = new Task(new Job(app, r.title, r.server, r.name, body, null));
+                t.recoveryFrom(r);
+                if (!enqueue(t, id)) return false;
+                RETRIES.remove(id);
+                return true;
+            }
+            return false;
+        }
+    }
+
+    static void pause(Task t) {
+        setPaused(t, true);
+    }
+
+    static void resume(Task t) {
+        setPaused(t, false);
+    }
+
+    static void setPaused(Task t, boolean paused) {
+        synchronized (LOCK) {
+            if (t == null || active != t || t.cancel) return;
+            synchronized (t) {
+                if (t.paused == paused) return;
+                t.paused = paused;
+                t.sampledAt = SystemClock.elapsedRealtime();
+                t.sampledBytes = t.done;
+                t.bytesPerSecond = 0;
+                if (!paused) t.notifyAll();
+            }
+        }
+    }
+
+    static void togglePause(String id) {
+        synchronized (LOCK) {
+            Task t = active;
+            if (t != null && t.id.equals(id)) setPaused(t, !t.paused);
+        }
+    }
+
     static void clearHistory(Context c) {
         synchronized (LOCK) {
             RETRIES.clear();
@@ -242,13 +409,13 @@ final class Transfers {
     static void cancel(String id) {
         synchronized (LOCK) {
             Task t = active;
-            if (t != null && t.id.equals(id)) t.cancel = true;
+            if (t != null && t.id.equals(id)) signalCancel(t);
         }
     }
 
     static void cancel(Task t) {
         synchronized (LOCK) {
-            if (active == t) t.cancel = true;
+            if (t != null && active == t) signalCancel(t);
             else if (PENDING.remove(t)) finish(t, Store.Rec.CANCELLED, "");
         }
     }
@@ -259,11 +426,30 @@ final class Transfers {
         }
     }
 
+    private static void signalCancel(Task t) {
+        synchronized (t) {
+            t.cancel = true;
+            t.paused = false;
+            t.notifyAll();
+        }
+    }
+
+    static void timeout(TransferService running) {
+        synchronized (LOCK) {
+            if (service != running) return;
+            if (active != null) {
+                active.interrupted = true;
+                signalCancel(active);
+            }
+            serviceFailure(running, running, null);
+        }
+    }
+
     static void serviceReady(TransferService running) {
         synchronized (LOCK) {
             clearStartTimeout();
             service = running;
-            if (active != null) active.warning = "";
+            if (active != null && !active.interrupted) active.warning = "";
             drainIfReady();
         }
     }
@@ -292,7 +478,9 @@ final class Transfers {
             for (Task t : PENDING) finish(t, Store.Rec.FAILED, SERVICE_FAILURE);
             PENDING.clear();
             if (active != null) {
-                active.warning = "백그라운드 전송이 중단될 수 있어요. 앱을 열어 두세요.";
+                active.warning = "백그라운드 전송 서비스가 중단됐어요. 재개 가능한 작업은 전송 기록에서 다시 시도하세요.";
+                active.interrupted = true;
+                signalCancel(active);
                 warn(c, active.warning);
             } else if (waiting) {
                 warn(c, SERVICE_FAILURE);
@@ -332,16 +520,18 @@ final class Transfers {
             String status = Store.Rec.DONE;
             String error = "";
             try {
-                if (t.cancel) throw new RemoteClient.Cancelled();
+                t.checkpoint();
                 t.job.body.run(t);
             } catch (RemoteClient.Cancelled x) {
-                status = Store.Rec.CANCELLED;
+                status = t.interrupted ? Store.Rec.INTERRUPTED : Store.Rec.CANCELLED;
+                if (t.interrupted) error = t.warning;
             } catch (Exception x) {
                 status = Store.Rec.FAILED;
                 error = x.getMessage() == null ? x.toString() : x.getMessage();
             }
             synchronized (LOCK) {
-                if (Store.Rec.FAILED.equals(status) && !t.cancel && t.retry != null) {
+                if (Store.Rec.FAILED.equals(status) && !t.cancel && t.retry != null
+                        && !"download".equals(t.kind)) {
                     RETRIES.put(t.id, new Job(t.job.app, t.title, t.server,
                             t.current.isEmpty() ? t.name : t.current, t.retry, t.job.after));
                     if (RETRIES.size() > MAX_RETRIES) RETRIES.remove(RETRIES.keySet().iterator().next());

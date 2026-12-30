@@ -18,6 +18,8 @@ import com.ferry.sftp.net.Server;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Comparator;
+import java.util.Locale;
 
 public class ServerListActivity extends Activity {
     private static final int REQUEST_STORAGE = 20;
@@ -31,6 +33,7 @@ public class ServerListActivity extends Activity {
     @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
+        App.initialize(this);
         Ui.window(this);
         if (b == null) readIncoming(getIntent());
         else {
@@ -58,6 +61,7 @@ public class ServerListActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        Ui.window(this);
         render();
     }
 
@@ -136,6 +140,11 @@ public class ServerListActivity extends Activity {
         list.removeAllViews();
         final Store store = Store.get(this);
         final List<Server> stored = store.servers();
+        final List<Store.Fav> favs = store.favorites();
+        int order = store.pref("server_order", 0);
+        if (order == 1) stored.sort(Comparator.comparing(Server::label, String.CASE_INSENSITIVE_ORDER));
+        else if (order == 2) stored.sort(Comparator.comparing((Server s) -> s.group, String.CASE_INSENSITIVE_ORDER)
+                .thenComparing(s -> s.protocol).thenComparing(Server::label, String.CASE_INSENSITIVE_ORDER));
         final List<Server> servers = new ArrayList<>();
         servers.add(store.server(Server.LOCAL_ID));
         servers.addAll(stored);
@@ -152,11 +161,11 @@ public class ServerListActivity extends Activity {
         titles.addView(Ui.text(this, "서버", 34, Ui.TEXT, true));
         head.addView(titles, Ui.weight(1));
         FrameLayout gear = Ui.iconButton(this, R.drawable.ic_settings, Ui.TEXT, "설정", v -> startActivity(new Intent(this, SettingsActivity.class)));
-        LinearLayout.LayoutParams gp0 = Ui.lp(Ui.dp(44), Ui.dp(44));
+        LinearLayout.LayoutParams gp0 = Ui.lp(Ui.dp(48), Ui.dp(48));
         gp0.rightMargin = Ui.dp(8);
         head.addView(gear, gp0);
         FrameLayout hist = Ui.iconButton(this, R.drawable.ic_history, Ui.TEXT, "전송 관리", v -> startActivity(new Intent(this, HistoryActivity.class)));
-        LinearLayout.LayoutParams hp0 = Ui.lp(Ui.dp(44), Ui.dp(44));
+        LinearLayout.LayoutParams hp0 = Ui.lp(Ui.dp(48), Ui.dp(48));
         hp0.rightMargin = Ui.dp(8);
         head.addView(hist, hp0);
         FrameLayout add = Ui.iconButton(this, R.drawable.ic_add, Ui.ON_PRIMARY, "서버 추가", v -> edit(null));
@@ -164,6 +173,12 @@ public class ServerListActivity extends Activity {
         Ui.press(add, Ui.PRIMARY, 26, 0);
         head.addView(add);
         list.addView(head);
+        if (store.storageWarning() != null) {
+            TextView warning = Ui.text(this, store.storageWarning(), 14, Ui.DANGER, true);
+            warning.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+            warning.setPadding(Ui.dp(4), Ui.dp(12), Ui.dp(4), Ui.dp(12));
+            list.addView(warning, Ui.lp(-1, -2));
+        }
 
         if (!incoming.isEmpty()) {
             TextView banner = Ui.text(this, incoming.size() + "개 파일을 복사할 저장 위치를 선택하세요", 14, Ui.ACCENT, true);
@@ -199,13 +214,25 @@ public class ServerListActivity extends Activity {
             columns.addView(shortcuts, new LinearLayout.LayoutParams(0, -2, 1));
             list.addView(columns, Ui.lp(-1, -2));
         }
-        for (final Server s : servers) connections.addView(serverCard(s), cardParams());
+        String previousGroup = null;
+        for (final Server s : servers) {
+            if (order == 2 && !s.isLocal()) {
+                String currentGroup = s.group.isEmpty() ? s.protocol.toUpperCase(Locale.ROOT) : s.group;
+                if (!currentGroup.equals(previousGroup)) {
+                    TextView heading = Ui.text(this, currentGroup, 14, Ui.ACCENT, true);
+                    heading.setAccessibilityHeading(true);
+                    heading.setPadding(Ui.dp(4), Ui.dp(16), Ui.dp(4), Ui.dp(10));
+                    connections.addView(heading);
+                    previousGroup = currentGroup;
+                }
+            }
+            connections.addView(serverCard(s), cardParams());
+        }
         if (stored.isEmpty()) {
             renderEmpty(expanded ? shortcuts : connections);
             return;
         }
 
-        List<Store.Fav> favs = store.favorites();
         if (expanded || !favs.isEmpty()) {
             TextView h = Ui.text(this, "즐겨찾기", 13, Ui.SUB, true);
             h.setAccessibilityHeading(true);
@@ -328,7 +355,7 @@ public class ServerListActivity extends Activity {
             open(s, null);
             return;
         }
-        new Ui.Sheet(this, s.label(), s.isCloud() ? Server.providerName(s.protocol) : s.protocol.toUpperCase() + " · " + s.host)
+        Ui.Sheet sheet = new Ui.Sheet(this, s.label(), s.isCloud() ? Server.providerName(s.protocol) : s.protocol.toUpperCase() + " · " + s.host)
                 .item(R.drawable.ic_play, "연결", false, () -> open(s, null))
                 .item(R.drawable.ic_edit, "편집", false, () -> edit(s))
                 .item(R.drawable.ic_copy, "복제", false, () -> {
@@ -342,8 +369,12 @@ public class ServerListActivity extends Activity {
                     } catch (IllegalStateException e) {
                         Ui.toast(this, e.getMessage());
                     }
-                })
-                .divider()
+                });
+        if (Store.get(this).pref("server_order", 0) == 0) {
+            sheet.item(R.drawable.ic_back, "위로 이동", false, () -> moveServer(s, -1))
+                    .item(R.drawable.ic_chevron, "아래로 이동", false, () -> moveServer(s, 1));
+        }
+        sheet.divider()
                 .item(R.drawable.ic_delete, "삭제", true, () ->
                         Ui.confirm(this, "서버 삭제", "'" + s.label() + "' 연결 정보와 즐겨찾기가 삭제돼요.", "삭제", true, () -> {
                             try {
@@ -356,6 +387,16 @@ public class ServerListActivity extends Activity {
                             }
                         }))
                 .show();
+    }
+
+    private void moveServer(Server server, int direction) {
+        try {
+            if (!Store.get(this).moveServer(server.id, direction))
+                Ui.toast(this, direction < 0 ? "첫 번째 서버예요." : "마지막 서버예요.");
+            render();
+        } catch (IllegalStateException e) {
+            Ui.toast(this, e.getMessage());
+        }
     }
 
     private void edit(Server s) {

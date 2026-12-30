@@ -16,6 +16,8 @@ import android.graphics.Point;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.Icon;
 import android.net.Uri;
+import android.media.MediaPlayer;
+import android.media.PlaybackParams;
 import android.os.Build;
 import android.os.Bundle;
 import android.util.Rational;
@@ -73,6 +75,19 @@ public class PlayerActivity extends Activity {
     private TextView viewButton;
     private MediaGestures gestures;
     private String shown = "";
+    private static final float[] SPEEDS = {.5f, .75f, 1f, 1.25f, 1.5f, 2f};
+    private MediaPlayer player;
+    private int speedIndex = 2, buffered;
+    private boolean buffering;
+    private String streamUrl;
+    private TextView speedButton, playbackInfo, retryButton;
+    private final Runnable slowStart = () -> {
+        if (!prepared && !isFinishing() && !isDestroyed()) {
+            playbackInfo.setText("연결이 오래 걸려요 · 네트워크를 확인하거나 다시 시도해 주세요");
+            playbackInfo.setVisibility(View.VISIBLE);
+            retryButton.setVisibility(View.VISIBLE);
+        }
+    };
 
     enum ViewMode {
         ORIGINAL("원본"), FIT_HEIGHT("세로맞춤"), FIT_WIDTH("가로맞춤"), FILL("채우기");
@@ -129,6 +144,7 @@ public class PlayerActivity extends Activity {
         super.onCreate(b);
         Ui.init(this);
         store = Store.get(this);
+        speedIndex = Math.max(0, Math.min(SPEEDS.length - 1, store.pref("player_speed", 2)));
         int savedViewMode = store.pref("player_view_mode", 0);
         viewMode = ViewMode.values()[savedViewMode >= 0 && savedViewMode < ViewMode.values().length ? savedViewMode : 0];
         playbackServer = getIntent().getStringExtra(InAppStream.SERVER);
@@ -138,6 +154,12 @@ public class PlayerActivity extends Activity {
             resumePosition = playback.position(playbackServer, playbackPath);
         }
         String url = getIntent().getStringExtra("url");
+        streamUrl = url;
+        if (url == null || url.isEmpty()) {
+            Ui.toast(this, "재생할 스트림 주소가 없어요");
+            finish();
+            return;
+        }
         String title = getIntent().getStringExtra("title");
         String[] n = getIntent().getStringArrayExtra("subNames");
         String[] u = getIntent().getStringArrayExtra("subUrls");
@@ -197,6 +219,21 @@ public class PlayerActivity extends Activity {
 
         spin = new ProgressBar(this);
         root.addView(spin, new FrameLayout.LayoutParams(Ui.dp(36), Ui.dp(36), Gravity.CENTER));
+        LinearLayout connection = new LinearLayout(this);
+        connection.setOrientation(LinearLayout.VERTICAL);
+        connection.setGravity(Gravity.CENTER);
+        playbackInfo = Ui.text(this, "스트림 연결 중…", 13, Color.WHITE, false);
+        playbackInfo.setGravity(Gravity.CENTER);
+        playbackInfo.setPadding(Ui.dp(12), Ui.dp(6), Ui.dp(12), Ui.dp(6));
+        playbackInfo.setBackgroundColor(0xBB000000);
+        playbackInfo.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        connection.addView(playbackInfo);
+        retryButton = Ui.button(this, "다시 시도", false, v -> retryPlayback());
+        retryButton.setVisibility(View.GONE);
+        connection.addView(retryButton);
+        FrameLayout.LayoutParams connectionParams = new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER_HORIZONTAL | Gravity.BOTTOM);
+        connectionParams.bottomMargin = Ui.dp(90);
+        root.addView(connection, connectionParams);
 
         topBar = new LinearLayout(this);
         topBar.setGravity(Gravity.CENTER_VERTICAL);
@@ -222,6 +259,10 @@ public class PlayerActivity extends Activity {
         Ui.press(viewButton, 0x66000000, 14, 0x66FFFFFF);
         updateViewButton();
         topBar.addView(viewButton, Ui.lp(-2, -2));
+        speedButton = Ui.button(this, speedLabel(), false, v -> chooseSpeed());
+        speedButton.setTextColor(Color.WHITE);
+        speedButton.setContentDescription("재생 속도 선택");
+        topBar.addView(speedButton);
         root.addView(topBar, new FrameLayout.LayoutParams(-1, -2, Gravity.TOP));
         setContentView(root);
 
@@ -229,7 +270,26 @@ public class PlayerActivity extends Activity {
         controller.setAnchorView(video);
         video.setMediaController(controller);
         video.setOnPreparedListener(mp -> {
+            player = mp;
             prepared = true;
+            buffering = false;
+            App.cancelUi(slowStart);
+            mp.setOnBufferingUpdateListener((media, percent) -> {
+                buffered = Math.max(0, Math.min(100, percent));
+                if (buffering) showBuffering();
+            });
+            mp.setOnInfoListener((media, what, extra) -> {
+                if (what == MediaPlayer.MEDIA_INFO_BUFFERING_START) {
+                    buffering = true;
+                    spin.setVisibility(View.VISIBLE);
+                    showBuffering();
+                } else if (what == MediaPlayer.MEDIA_INFO_BUFFERING_END) {
+                    buffering = false;
+                    spin.setVisibility(View.GONE);
+                    playbackInfo.setVisibility(View.GONE);
+                }
+                return false;
+            });
             int duration = video.getDuration();
             if (duration > 0 && resumePosition >= duration) resumePosition = 0;
             if (playback != null && !recorded) {
@@ -245,7 +305,10 @@ public class PlayerActivity extends Activity {
             videoH = mp.getVideoHeight();
             video.requestLayout();
             spin.setVisibility(View.GONE);
+            playbackInfo.setVisibility(View.GONE);
+            retryButton.setVisibility(View.GONE);
             video.start();
+            applySpeed(speedIndex);
             updatePip();
             showBar();
         });
@@ -256,16 +319,92 @@ public class PlayerActivity extends Activity {
             if (recorded) playback.checkpoint(playbackServer, playbackPath, 0);
         });
         video.setOnErrorListener((mp, what, extra) -> {
+            if (prepared) {
+                try { resumePosition = Math.max(0, video.getCurrentPosition()); }
+                catch (RuntimeException ignored) {}
+            }
             prepared = false;
+            player = null;
+            App.cancelUi(slowStart);
             spin.setVisibility(View.GONE);
-            Ui.toast(this, "이 형식은 앱에서 재생할 수 없어요. '다른 앱으로 스트리밍'을 사용해 보세요");
+            playbackInfo.setVisibility(View.VISIBLE);
+            playbackInfo.setText(playbackError(what, extra));
+            retryButton.setVisibility(View.VISIBLE);
+            showBar();
             return true;
         });
         video.setVideoURI(Uri.parse(url));
+        App.uiDelayed(slowStart, 20000);
 
         if (subUrls.length > 0) selectSubtitle(preferredSubtitle());
         hideSystemBars();
         showBar();
+    }
+
+    static String playbackError(int what, int extra) {
+        String reason;
+        if (extra == MediaPlayer.MEDIA_ERROR_IO || extra == MediaPlayer.MEDIA_ERROR_TIMED_OUT) {
+            reason = "스트림 연결이 끊겼거나 응답 시간이 초과됐어요";
+        } else if (extra == MediaPlayer.MEDIA_ERROR_UNSUPPORTED || extra == MediaPlayer.MEDIA_ERROR_MALFORMED) {
+            reason = "이 기기의 디코더가 형식/코덱을 지원하지 않거나 파일이 손상됐어요";
+        } else if (what == MediaPlayer.MEDIA_ERROR_SERVER_DIED) {
+            reason = "기기의 미디어 서비스가 중단됐어요";
+        } else reason = "스트림을 재생할 수 없어요";
+        return reason + " (" + what + "/" + extra + ")\n다시 시도하거나 브라우저의 다른 앱으로 스트리밍을 사용해 주세요";
+    }
+
+    private String speedLabel() { return String.format(Locale.US, "%s×", Float.toString(SPEEDS[speedIndex])); }
+
+    private void chooseSpeed() {
+        String[] labels = new String[SPEEDS.length];
+        for (int i = 0; i < labels.length; i++) labels[i] = SPEEDS[i] + "×";
+        new android.app.AlertDialog.Builder(this).setTitle("재생 속도 (기기 디코더 지원에 따름)")
+                .setSingleChoiceItems(labels, speedIndex, (d, i) -> {
+                    d.dismiss();
+                    if (!prepared) { Ui.toast(this, "재생 준비 후 속도를 바꿀 수 있어요"); return; }
+                    applySpeed(i);
+                }).setNegativeButton("닫기", null).show();
+    }
+
+    private void applySpeed(int choice) {
+        if (!prepared || player == null) return;
+        try {
+            boolean playing = video.isPlaying();
+            player.setPlaybackParams(new PlaybackParams().allowDefaults().setSpeed(SPEEDS[choice]).setPitch(1f));
+            if (!playing) video.pause();
+            speedIndex = choice;
+            store.setPref("player_speed", choice);
+            speedButton.setText(speedLabel());
+        } catch (IllegalArgumentException | IllegalStateException error) {
+            Ui.toast(this, "이 기기의 디코더는 요청한 재생 속도를 지원하지 않아요");
+            try {
+                float actual = player.getPlaybackParams().getSpeed();
+                int index = java.util.Arrays.binarySearch(SPEEDS, actual);
+                if (index >= 0) {
+                    speedIndex = index;
+                    speedButton.setText(speedLabel());
+                } else speedButton.setText(actual + "×");
+            } catch (RuntimeException ignored) {}
+        }
+    }
+
+    private void showBuffering() {
+        playbackInfo.setText("버퍼링 중 · 수신 버퍼 " + buffered + "%\n계속 멈추면 네트워크를 확인해 주세요");
+        playbackInfo.setVisibility(View.VISIBLE);
+    }
+
+    private void retryPlayback() {
+        if (prepared) savePlaybackPosition();
+        prepared = false; player = null; buffering = false; completed = false;
+        restoringPosition = false;
+        buffered = 0;
+        spin.setVisibility(View.VISIBLE);
+        playbackInfo.setText("다시 연결 중…");
+        retryButton.setVisibility(View.GONE);
+        video.stopPlayback();
+        video.setVideoURI(Uri.parse(streamUrl));
+        App.cancelUi(slowStart);
+        App.uiDelayed(slowStart, 20000);
     }
 
     private void savePlaybackPosition() {
@@ -541,7 +680,8 @@ public class PlayerActivity extends Activity {
     }
 
     private boolean supportsPip() {
-        return getPackageManager().hasSystemFeature(android.content.pm.PackageManager.FEATURE_PICTURE_IN_PICTURE);
+        return !Privacy.enabled(this)
+                && getPackageManager().hasSystemFeature(android.content.pm.PackageManager.FEATURE_PICTURE_IN_PICTURE);
     }
 
     private PictureInPictureParams pipParams() {
@@ -636,10 +776,11 @@ public class PlayerActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        App.cancelUi(slowStart);
         App.cancelUi(playbackTick);
         App.cancelUi(hideBar);
         App.cancelUi(subTick);
-        video.stopPlayback();
+        if (video != null) video.stopPlayback();
         if (isFinishing()) stopService(new Intent(this, KeepAliveService.class));
         super.onDestroy();
     }

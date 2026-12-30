@@ -43,6 +43,21 @@ public class Server {
     public String passphrase = "";
     public String credentialsError;
     public String startPath = "";
+    public String group = "";
+    public int connectTimeoutSeconds = 15;
+    public int readTimeoutSeconds = 30;
+    public String ftpEncoding = "UTF-8";
+    public boolean ftpPassive = true;
+    /** New profiles disable SHA-1 RSA; Store explicitly preserves the old default on migration. */
+    public boolean legacySshRsa;
+
+    public int connectTimeoutMillis() {
+        return Math.max(5, Math.min(120, connectTimeoutSeconds)) * 1000;
+    }
+
+    public int readTimeoutMillis() {
+        return Math.max(5, Math.min(600, readTimeoutSeconds)) * 1000;
+    }
 
     public static int defaultPort(String protocol) {
         return FTP.equals(protocol) || FTPS.equals(protocol) ? 21 : 22;
@@ -59,12 +74,18 @@ public class Server {
         s.user = user; s.useKey = useKey; s.password = password; s.keyText = keyText;
         s.passphrase = passphrase; s.startPath = startPath;
         s.credentialsError = credentialsError;
+        s.group = group; s.connectTimeoutSeconds = connectTimeoutSeconds;
+        s.readTimeoutSeconds = readTimeoutSeconds; s.ftpEncoding = ftpEncoding;
+        s.ftpPassive = ftpPassive; s.legacySshRsa = legacySshRsa;
         return s;
     }
 
-    /** Pins host key fingerprints (trust on first use). */
+    /** Pin storage and interactive authentication. Missing UI must fail closed on first contact. */
     public interface HostKeys {
         String get(String hostPort);
         void put(String hostPort, String fingerprint);
+        default boolean confirm(String hostPort, String fingerprint) { return false; }
+        default String[] challenge(String hostPort, String name, String instruction,
+                                   String[] prompts, boolean[] echo) { return null; }
     }
 }

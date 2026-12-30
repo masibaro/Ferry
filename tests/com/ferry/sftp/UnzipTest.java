@@ -17,7 +17,7 @@ import org.apache.commons.compress.compressors.bzip2.BZip2CompressorOutputStream
 import org.tukaani.xz.LZMA2Options;
 import org.tukaani.xz.XZOutputStream;
 @RunWith(RobolectricTestRunner.class)
-@Config(sdk=34, manifest="/root/ferry/AndroidManifest.xml", resourceDir="/root/ferry/res")
+@Config(sdk=34, manifest="AndroidManifest.xml", resourceDir="res")
 public class UnzipTest {
   private void wait(int n) throws Exception { for (int i=0;i<n;i++){ Thread.sleep(100); org.robolectric.shadows.ShadowLooper.idleMainLooper(); } }
   private void zip(File f, String... pairs) throws Exception {

@@ -12,6 +12,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.security.GeneralSecurityException;
+import java.nio.charset.Charset;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -19,7 +20,7 @@ import java.util.List;
 /** FTP / explicit FTPS. A fresh control connection is used per operation so calls are thread safe. */
 public class FtpClient extends RemoteClient {
     private final Server cfg;
-    private boolean ok;
+    private volatile boolean ok;
 
     public FtpClient(Server cfg) {
         this.cfg = cfg;
@@ -49,13 +50,20 @@ public class FtpClient extends RemoteClient {
                 }
             };
         }
-        f.setConnectTimeout(15000);
-        f.setDefaultTimeout(30000);
-        f.setDataTimeout(Duration.ofSeconds(30));
-        f.setControlEncoding("UTF-8");
+        try {
+            if (cfg.ftpEncoding == null || !Charset.isSupported(cfg.ftpEncoding)) {
+                throw new IOException("지원하지 않는 FTP 문자 인코딩이에요");
+            }
+        } catch (IllegalArgumentException e) {
+            throw new IOException("FTP 문자 인코딩이 올바르지 않아요", e);
+        }
+        f.setConnectTimeout(cfg.connectTimeoutMillis());
+        f.setDefaultTimeout(cfg.readTimeoutMillis());
+        f.setDataTimeout(Duration.ofMillis(cfg.readTimeoutMillis()));
+        f.setControlEncoding(cfg.ftpEncoding);
         try {
             f.connect(cfg.host, cfg.port);
-            f.setSoTimeout(30000);
+            f.setSoTimeout(cfg.readTimeoutMillis());
             if (!FTPReply.isPositiveCompletion(f.getReplyCode())) throw new IOException("서버가 연결을 거부했습니다");
             if (f instanceof FTPSClient) {
                 ((FTPSClient) f).execPBSZ(0);
@@ -63,7 +71,8 @@ public class FtpClient extends RemoteClient {
             }
             String user = cfg.user.isEmpty() ? "anonymous" : cfg.user;
             if (!f.login(user, cfg.password)) throw new IOException("인증 실패: 아이디/비밀번호를 확인하세요");
-            f.enterLocalPassiveMode();
+            if (cfg.ftpPassive) f.enterLocalPassiveMode();
+            else f.enterLocalActiveMode();
             f.setFileType(FTP.BINARY_FILE_TYPE);
             f.setListHiddenFiles(true);
             f.setBufferSize(64 * 1024);

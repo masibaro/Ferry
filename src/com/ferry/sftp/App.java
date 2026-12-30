@@ -1,6 +1,7 @@
 package com.ferry.sftp;
 
 import android.content.Context;
+import android.app.Application;
 import android.os.Handler;
 import android.os.Looper;
 
@@ -25,9 +26,12 @@ final class App {
     private static final ExecutorService IO = Executors.newCachedThreadPool();
     private static final ExecutorService QUEUE = Executors.newSingleThreadExecutor();
     private static final Map<String, RemoteClient> CLIENTS = new HashMap<>();
+    private static boolean initialized;
+    private static boolean sshProviderReady;
     static final StreamServer STREAMS = new StreamServer();
 
-    static {
+    private static synchronized void ensureSshProvider() {
+        if (sshProviderReady) return;
         // Android's bundled "BC" lacks Ed25519 and friends; swap in the full one that ships with the app.
         try {
             Security.removeProvider("BC");
@@ -35,9 +39,19 @@ final class App {
         } catch (Throwable ignored) {
             // JSch falls back to the platform providers
         }
+        sshProviderReady = true;
     }
 
     private App() {}
+
+    static synchronized void initialize(Context context) {
+        if (initialized) return;
+        Context application = context.getApplicationContext();
+        Diagnostics.initialize(application);
+        Store.get(application);
+        if (application instanceof Application) Privacy.initialize((Application) application);
+        initialized = true;
+    }
 
     static void io(Runnable r) {
         IO.execute(r);
@@ -60,10 +74,14 @@ final class App {
     }
 
     static RemoteClient newClient(Context c, Server s) {
+        initialize(c);
         if (s.isLocal()) return new com.ferry.sftp.net.LocalClient(s.startPath);
         if (Server.DROPBOX.equals(s.protocol)) return new com.ferry.sftp.net.DropboxClient(s.host, s.password);
         if (Server.GDRIVE.equals(s.protocol)) return new com.ferry.sftp.net.DriveClient(s.host, s.passphrase, s.password);
-        if (Server.SFTP.equals(s.protocol)) return new SftpClient(s, Store.get(c));
+        if (Server.SFTP.equals(s.protocol)) {
+            ensureSshProvider();
+            return new SftpClient(s, Store.get(c));
+        }
         return new FtpClient(s);
     }
 

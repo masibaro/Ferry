@@ -23,7 +23,7 @@ import org.json.JSONException;
 
 /** App-wide settings: cache usage, browser defaults and clearing of stored history. */
 public class SettingsActivity extends Activity {
-    private static final int EXPORT_SERVERS = 31, IMPORT_SERVERS = 32;
+    private static final int EXPORT_SERVERS = 31, IMPORT_SERVERS = 32, EXPORT_SETTINGS = 33, EXPORT_DIAGNOSTICS = 34;
     private LinearLayout list;
     private TextView cacheValue;
 
@@ -59,11 +59,62 @@ public class SettingsActivity extends Activity {
         setContentView(AdaptiveLayout.centered(root, 720));
 
         final Store store = Store.get(this);
+        section("화면");
+        String[] themes = {"시스템 설정", "밝게", "어둡게"};
+        int theme = Math.max(0, Math.min(2, store.pref("theme", 0)));
+        row("화면 테마", "뷰어의 독서 테마와는 별도로 적용해요.", themes[theme], () -> {
+            Ui.Sheet sheet = new Ui.Sheet(this, "화면 테마", null);
+            for (int i = 0; i < themes.length; i++) {
+                int selected = i;
+                sheet.item(R.drawable.ic_settings, themes[i], false, () -> {
+                    store.setPref("theme", selected);
+                    render();
+                });
+            }
+            sheet.show();
+        });
+
         section("서버 목록");
+        String[] orders = {"저장 순서", "이름순", "그룹·프로토콜"};
+        row("서버 정렬", "저장 순서에서는 서버 메뉴에서 위·아래로 이동할 수 있어요.",
+                orders[Math.max(0, Math.min(2, store.pref("server_order", 0)))], () -> {
+                    Ui.Sheet sheet = new Ui.Sheet(this, "서버 정렬", null);
+                    for (int i = 0; i < orders.length; i++) {
+                        int selected = i;
+                        sheet.item(R.drawable.ic_server, orders[i], false, () -> {
+                            store.setPref("server_order", selected);
+                            render();
+                        });
+                    }
+                    sheet.show();
+                });
         row("서버 목록 내보내기", "연결 정보만 저장해요. 비밀번호·개인 키·로그인 토큰은 제외돼요.",
                 "저장", () -> pickServerBackup(EXPORT_SERVERS));
         row("서버 목록 불러오기", "기존 서버는 그대로 두고 새 항목만 추가해요.",
                 "불러오기", () -> pickServerBackup(IMPORT_SERVERS));
+        row("전체 설정 내보내기", "서버·즐겨찾기·읽던 위치·책갈피·화면 설정. 인증 정보와 호스트 키는 제외돼요. "
+                        + "서버 이름·파일 경로·메모가 포함되므로 안전한 곳에 보관하세요.",
+                "저장", () -> pickServerBackup(EXPORT_SETTINGS));
+
+        section("개인 정보 보호");
+        row("앱 잠금", "생체 인증 또는 휴대폰 PIN·패턴·비밀번호. 앱을 떠나면 다시 잠기며 전송은 계속돼요.",
+                Privacy.enabled(this) ? "켜짐" : "꺼짐", () -> {
+                    Privacy.setEnabled(this, !Privacy.enabled(this));
+                    render();
+                });
+        boolean privateNames = Privacy.hideNotificationNames(this);
+        row("알림에서 이름 숨기기", "파일 이름과 서버 이름 대신 진행 상태만 표시해요.",
+                privateNames ? "켜짐" : "꺼짐", () -> {
+                    store.setPref("private_notifications", privateNames ? 0 : 1);
+                    render();
+                });
+        boolean history = Privacy.recordHistory(this);
+        row("완료·열람 기록 저장", "새로운 완료 전송·열람 기록에 적용해요. 기존 기록은 아래에서 지울 수 있어요. "
+                        + "중단된 전송의 복구 정보는 남아요.",
+                history ? "켜짐" : "꺼짐", () -> {
+                    store.setPref("privacy_history", history ? 0 : 1);
+                    render();
+                });
 
         section("저장 공간");
         cacheValue = row("캐시", "영상·문서·미리보기 임시 파일", "삭제", () ->
@@ -83,6 +134,12 @@ public class SettingsActivity extends Activity {
             store.setShowHidden(!store.showHidden());
             render();
         });
+        boolean verification = store.pref("verify_transfer", 0) == 1;
+        row("전송 내용 검증", "지원되는 전송에서 원본과 대상의 해시를 비교해요. 시간·데이터 사용량이 늘 수 있어요.",
+                verification ? "켜짐" : "꺼짐", () -> {
+                    store.setPref("verify_transfer", verification ? 0 : 1);
+                    render();
+                });
 
         section("뷰어");
         boolean volumePages = store.pref("reader_volume_keys", 0) == 1;
@@ -110,6 +167,13 @@ public class SettingsActivity extends Activity {
                 }));
 
         section("정보");
+        row("오픈소스 라이선스", "앱에 포함된 라이브러리의 라이선스와 고지", "보기", this::showLicenses);
+        row("진단 정보 내보내기", "기기 내 오류 종류·코드 위치·버전만 저장해요. 인증 정보·파일 경로·서버 정보는 포함하지 않아요.",
+                "저장", () -> pickServerBackup(EXPORT_DIAGNOSTICS));
+        row("진단 정보 삭제", "기기에 저장된 오류 정보", "삭제", () -> {
+            Diagnostics.clear(this);
+            Ui.toast(this, "지웠어요");
+        });
         String version = "";
         try {
             version = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
@@ -119,14 +183,15 @@ public class SettingsActivity extends Activity {
     }
 
     private void pickServerBackup(int request) {
-        boolean export = request == EXPORT_SERVERS;
-        if (export && Store.get(this).servers().isEmpty()) {
+        boolean export = request != IMPORT_SERVERS;
+        if (request == EXPORT_SERVERS && Store.get(this).servers().isEmpty()) {
             Ui.toast(this, "내보낼 서버가 없어요.");
             return;
         }
         Intent intent = new Intent(export ? Intent.ACTION_CREATE_DOCUMENT : Intent.ACTION_OPEN_DOCUMENT)
                 .addCategory(Intent.CATEGORY_OPENABLE).setType(export ? "application/json" : "*/*");
-        if (export) intent.putExtra(Intent.EXTRA_TITLE, "Ferry-servers.json");
+        if (export) intent.putExtra(Intent.EXTRA_TITLE, request == EXPORT_SERVERS ? "Ferry-servers.json"
+                : request == EXPORT_SETTINGS ? "Ferry-settings.json" : "Ferry-diagnostics.json");
         try {
             startActivityForResult(intent, request);
         } catch (ActivityNotFoundException e) {
@@ -134,9 +199,53 @@ public class SettingsActivity extends Activity {
         }
     }
 
+    private void showLicenses() {
+        App.io(() -> {
+            try {
+                List<String> paths = ThirdPartyNotices.files(getAssets());
+                App.ui(() -> {
+                    if (isDestroyed() || isFinishing()) return;
+                    if (paths.isEmpty()) {
+                        Ui.toast(this, "이 빌드에 포함된 라이선스 문서가 없어요.");
+                        return;
+                    }
+                    String[] labels = new String[paths.size()];
+                    for (int i = 0; i < labels.length; i++) labels[i] = paths.get(i).substring("third-party/".length());
+                    new android.app.AlertDialog.Builder(this).setTitle("오픈소스 라이선스")
+                            .setItems(labels, (dialog, index) -> showLicense(paths.get(index)))
+                            .setNegativeButton("닫기", null).show();
+                });
+            } catch (IOException error) {
+                App.ui(() -> Ui.toast(this, "라이선스 목록을 읽지 못했어요."));
+            }
+        });
+    }
+
+    private void showLicense(String path) {
+        App.io(() -> {
+            try {
+                String text = ThirdPartyNotices.read(getAssets(), path);
+                App.ui(() -> {
+                    if (isDestroyed() || isFinishing()) return;
+                    ScrollView scroll = new ScrollView(this);
+                    TextView notice = Ui.text(this, text, 13, Ui.TEXT, false);
+                    notice.setTextIsSelectable(true);
+                    notice.setPadding(Ui.dp(18), Ui.dp(12), Ui.dp(18), Ui.dp(12));
+                    scroll.setBackgroundColor(Ui.BG);
+                    scroll.addView(notice);
+                    new android.app.AlertDialog.Builder(this).setTitle(path.substring("third-party/".length()))
+                            .setView(scroll).setPositiveButton("닫기", null).show();
+                });
+            } catch (IOException error) {
+                App.ui(() -> Ui.toast(this, "라이선스 문서를 읽지 못했어요."));
+            }
+        });
+    }
+
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
-        if (result != RESULT_OK || (request != EXPORT_SERVERS && request != IMPORT_SERVERS)) return;
+        if (result != RESULT_OK || (request != EXPORT_SERVERS && request != IMPORT_SERVERS
+                && request != EXPORT_SETTINGS && request != EXPORT_DIAGNOSTICS)) return;
         Uri uri = data == null ? null : data.getData();
         if (uri == null) {
             Ui.toast(this, "선택한 파일을 열 수 없어요.");
@@ -146,26 +255,29 @@ public class SettingsActivity extends Activity {
             Store store = Store.get(this);
             String message;
             try {
-                if (request == EXPORT_SERVERS) {
-                    byte[] backup = store.exportServers();
+                if (request != IMPORT_SERVERS) {
+                    byte[] backup = request == EXPORT_SERVERS ? store.exportServers()
+                            : request == EXPORT_SETTINGS ? store.exportSettings() : Diagnostics.export(this);
                     try (OutputStream out = getContentResolver().openOutputStream(uri, "wt")) {
                         if (out == null) throw new IOException("선택한 파일에 쓸 수 없어요.");
                         out.write(backup);
                     }
-                    message = "서버 목록을 저장했어요.";
+                    message = request == EXPORT_SERVERS ? "서버 목록을 저장했어요."
+                            : request == EXPORT_SETTINGS ? "전체 설정을 저장했어요." : "진단 정보를 저장했어요.";
                 } else {
                     int added;
                     try (InputStream in = getContentResolver().openInputStream(uri)) {
                         if (in == null) throw new IOException("선택한 파일을 읽을 수 없어요.");
                         added = store.importServers(in);
                     }
-                    message = added == 0 ? "추가할 새 서버가 없어요."
-                            : "서버 " + added + "개를 추가했어요. 필요한 로그인 정보를 다시 설정하세요.";
+                    message = "설정을 불러왔어요. 서버 " + added + "개 추가 · 필요한 로그인 정보를 다시 설정하세요.";
                 }
-            } catch (IOException | JSONException | SecurityException | IllegalArgumentException e) {
-                android.util.Log.w("Ferry", "Server backup failed: " + e.getClass().getSimpleName());
-                message = request == EXPORT_SERVERS ? "서버 목록을 저장하지 못했어요."
-                        : "서버 목록을 불러오지 못했어요. Ferry 설정 파일인지 확인해 주세요.";
+            } catch (IOException e) {
+                Diagnostics.event("SETTINGS_BACKUP_IO_FAILED");
+                message = e.getMessage() == null ? "설정 파일을 읽거나 저장하지 못했어요." : e.getMessage();
+            } catch (JSONException | SecurityException | IllegalArgumentException e) {
+                Diagnostics.event("SETTINGS_BACKUP_INVALID");
+                message = "설정 파일이 손상되었거나 형식이 올바르지 않아요. 기존 설정은 그대로예요.";
             }
             String status = message;
             App.ui(() -> Ui.toast(getApplicationContext(), status));
@@ -194,11 +306,15 @@ public class SettingsActivity extends Activity {
         if (!action.isEmpty() && click != null) {
             TextView b = Ui.text(this, action, 14, Ui.ACCENT, true);
             b.setGravity(Gravity.CENTER);
-            b.setMinHeight(Ui.dp(44));
+            b.setMinHeight(Ui.dp(48));
+            b.setMinimumWidth(Ui.dp(48));
+            b.setContentDescription(name + " · " + action);
+            b.setFocusable(true);
             b.setPadding(Ui.dp(14), 0, Ui.dp(14), 0);
             b.setOnClickListener(v -> click.run());
             r.addView(b);
             r.setOnClickListener(v -> click.run());
+            r.setFocusable(true);
         }
         LinearLayout.LayoutParams lp = Ui.lp(-1, -2);
         lp.bottomMargin = Ui.dp(8);
@@ -231,6 +347,7 @@ public class SettingsActivity extends Activity {
     }
 
     long clearCache() {
+        MediaPreview.trim();
         long removed = 0;
         for (File root : cacheRoots()) removed += CacheFiles.clear(root);
         return removed;

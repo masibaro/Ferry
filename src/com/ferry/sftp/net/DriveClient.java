@@ -9,15 +9,15 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.PushbackInputStream;
 import java.net.HttpURLConnection;
-import java.text.ParseException;
-import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.TimeZone;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /** Google Drive exposed as a path tree. Drive is id-based, so paths are resolved name by name and cached. */
 public class DriveClient extends CloudClient {
@@ -25,7 +25,8 @@ public class DriveClient extends CloudClient {
     static final String FOLDER = "application/vnd.google-apps.folder";
     private static final String FIELDS = "id,name,mimeType,size,modifiedTime";
     private final String api, upload;
-    private final Map<String, String> ids = new HashMap<>();
+    private final Map<String, String> ids = new ConcurrentHashMap<>();
+    private static final Pattern ALIAS = Pattern.compile("^(.*) \\[Drive ([A-Za-z0-9_-]+)\\](\\.[^.]*)?$");
 
     public DriveClient(String clientId, String clientSecret, String refreshToken) {
         this("https://www.googleapis.com", "https://oauth2.googleapis.com/token", clientId, clientSecret, refreshToken);
@@ -45,13 +46,12 @@ public class DriveClient extends CloudClient {
     }
 
     private JSONObject call(String method, String url, JSONObject body) throws IOException {
-        HttpURLConnection c = authed(url, method);
         byte[] data = null;
         if (body != null) {
-            c.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
             data = Http.bytes(body.toString());
         }
-        return Http.json(Http.send(c, data));
+        return Http.json(request(url, method, data, body == null ? null : "application/json; charset=UTF-8",
+                "GET".equals(method)));
     }
 
     private static String quote(String s) {
@@ -85,10 +85,25 @@ public class DriveClient extends CloudClient {
         if (cached != null) return cached;
         String parent = resolve(Paths.parent(p));
         if (parent == null) return null;
-        List<JSONObject> found = query("name = " + quote(Paths.name(p)) + " and " + quote(parent)
+        String name = Paths.name(p);
+        Matcher alias = ALIAS.matcher(name);
+        String expectedId = null;
+        if (alias.matches()) {
+            name = alias.group(1) + (alias.group(3) == null ? "" : alias.group(3));
+            expectedId = alias.group(2);
+        }
+        List<JSONObject> found = query("name = " + quote(name) + " and " + quote(parent)
                 + " in parents and trashed = false");
         if (found.isEmpty()) return null;
-        String id = found.get(0).optString("id");
+        String id = null;
+        if (expectedId != null) {
+            for (JSONObject item : found) if (expectedId.equals(item.optString("id"))) id = expectedId;
+            if (id == null) return null;
+        } else {
+            if (found.size() > 1) throw new IOException("같은 이름의 Drive 파일이 여러 개예요. 폴더를 새로고침해 구분된 항목을 선택하세요.");
+            id = found.get(0).optString("id");
+        }
+        if (id.isEmpty()) throw new IOException("Drive 파일 식별자가 없어요");
         ids.put(p, id);
         return id;
     }
@@ -107,20 +122,11 @@ public class DriveClient extends CloudClient {
         }
     }
 
-    private RemoteEntry entry(JSONObject o, String dir) {
+    private RemoteEntry entry(JSONObject o, String dir) throws IOException {
         boolean folder = FOLDER.equals(o.optString("mimeType"));
         RemoteEntry e = new RemoteEntry(o.optString("name"), Paths.join(dir, o.optString("name")), folder);
         e.size = o.optLong("size");
-        String when = o.optString("modifiedTime");
-        if (when.length() >= 19) {
-            try {
-                SimpleDateFormat f = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.US);
-                f.setTimeZone(TimeZone.getTimeZone("UTC"));
-                e.mtime = f.parse(when.substring(0, 19)).getTime() / 1000;
-            } catch (ParseException ignored) {
-                e.mtime = 0;
-            }
-        }
+        e.mtime = CloudDates.millis(o.optString("modifiedTime"));
         return e;
     }
 
@@ -128,9 +134,24 @@ public class DriveClient extends CloudClient {
         String d = norm(dir);
         String id = need(d);
         List<RemoteEntry> out = new ArrayList<>();
-        for (JSONObject o : query(quote(id) + " in parents and trashed = false")) {
+        java.util.Set<String> paths = new java.util.HashSet<>();
+        List<JSONObject> items = query(quote(id) + " in parents and trashed = false");
+        Map<String, Integer> names = new HashMap<>();
+        for (JSONObject item : items) names.merge(item.optString("name"), 1, Integer::sum);
+        ids.entrySet().removeIf(item -> Paths.parent(item.getKey()).equals(d));
+        for (JSONObject o : items) {
             RemoteEntry e = entry(o, d);
             if (!e.name.isEmpty() && e.name.indexOf('/') < 0) {
+                if (names.get(e.name) > 1) {
+                    String nativeId = o.optString("id");
+                    if (!nativeId.matches("[A-Za-z0-9_-]+")) throw new IOException("Drive 파일 식별자가 올바르지 않아요");
+                    int dot = e.dir ? -1 : e.name.lastIndexOf('.');
+                    String stem = dot > 0 ? e.name.substring(0, dot) : e.name;
+                    String ext = dot > 0 ? e.name.substring(dot) : "";
+                    e.name = stem + " [Drive " + nativeId + "]" + ext;
+                    e.path = Paths.join(d, e.name);
+                }
+                if (!paths.add(e.path)) throw new IOException("Drive 파일의 표시 이름을 구분할 수 없어요. 파일 이름을 바꾼 뒤 다시 시도하세요.");
                 out.add(e);
                 ids.put(norm(e.path), o.optString("id"));
             }
@@ -144,8 +165,11 @@ public class DriveClient extends CloudClient {
         String id = resolve(p);
         if (id == null) return null;
         try {
-            return entry(call("GET", api + "/drive/v3/files/" + id + "?" + Http.form("fields", FIELDS,
+            RemoteEntry entry = entry(call("GET", api + "/drive/v3/files/" + id + "?" + Http.form("fields", FIELDS,
                     "supportsAllDrives", "true"), null), Paths.parent(p));
+            entry.path = p;
+            entry.name = Paths.name(p);
+            return entry;
         } catch (Http.StatusException e) {
             if (e.code == 404) {
                 forget(p);
@@ -206,9 +230,7 @@ public class DriveClient extends CloudClient {
         if (offset > 0) c.setRequestProperty("Range", "bytes=" + offset + "-");
         int code = c.getResponseCode();
         if (code == 200 || code == 206) {
-            InputStream in = c.getInputStream();
-            if (code == 200 && offset > 0) DropboxClient.skip(in, offset);
-            return in;
+            return responseStream(c, offset);
         }
         String body = Http.readAll(c.getErrorStream());
         c.disconnect();

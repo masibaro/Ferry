@@ -19,7 +19,7 @@ final class Crypto {
 
     private Crypto() {}
 
-    private static SecretKey key() throws Exception {
+    private static synchronized SecretKey key() throws Exception {
         KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
         ks.load(null);
         if (!ks.containsAlias(ALIAS)) {
@@ -54,6 +54,7 @@ final class Crypto {
         if (stored == null || stored.isEmpty() || !stored.startsWith(PREFIX)) return stored == null ? "" : stored;
         try {
             byte[] all = Base64.decode(stored.substring(PREFIX.length()), Base64.NO_WRAP);
+            if (all.length < 28) throw new IllegalArgumentException("Invalid encrypted credential");
             Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
             c.init(Cipher.DECRYPT_MODE, key(), new GCMParameterSpec(128, all, 0, 12));
             return new String(c.doFinal(all, 12, all.length - 12), StandardCharsets.UTF_8);
@@ -63,6 +64,6 @@ final class Crypto {
     }
 
     static boolean isLegacy(String value) {
-        return !value.isEmpty() && !value.startsWith(PREFIX);
+        return value != null && !value.isEmpty() && !value.startsWith(PREFIX);
     }
 }

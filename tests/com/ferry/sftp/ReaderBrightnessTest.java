@@ -18,7 +18,7 @@ import org.robolectric.RobolectricTestRunner;
 import org.robolectric.annotation.Config;
 
 @RunWith(RobolectricTestRunner.class)
-@Config(sdk = 34, manifest = "/root/ferry/AndroidManifest.xml", resourceDir = "/root/ferry/res")
+@Config(sdk = 34, manifest = "AndroidManifest.xml", resourceDir = "res")
 public class ReaderBrightnessTest {
     @Test public void leftSwipeChangesOnlyWindowBrightnessAndCancelsReaderTouch() {
         Activity activity = Robolectric.buildActivity(Activity.class).setup().get();

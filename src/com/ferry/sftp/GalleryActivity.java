@@ -14,6 +14,9 @@ import android.view.animation.DecelerateInterpolator;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import android.widget.ImageView;
+import android.widget.BaseAdapter;
+import android.widget.GridView;
 
 import com.ferry.sftp.net.Paths;
 import com.ferry.sftp.net.RemoteClient;
@@ -21,6 +24,7 @@ import com.ferry.sftp.net.RemoteEntry;
 import com.ferry.sftp.net.Server;
 
 import java.io.IOException;
+import java.io.File;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -54,6 +58,10 @@ public class GalleryActivity extends Activity {
     private Bitmap enhancementSource, enhanced;
     private LinearLayout bar, controls;
     private TextView mangaButton, directionButton, splitButton, enhancementButton;
+    private TextView comparisonButton, detail;
+    private boolean comparison;
+    private ZoomImageTiles tiles;
+    private File archiveRoot;
     private static final String[] ENHANCEMENT_LABELS = {"끔", "약하게", "강하게"};
 
     private static final class Preview {
@@ -66,6 +74,10 @@ public class GalleryActivity extends Activity {
         private final Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG);
         private final RectF bounds = new RectF();
         private Bitmap bitmap;
+        private Bitmap original;
+        private boolean comparison;
+        private int strength;
+        private ZoomImageTiles tiles;
         private int region;
         private final android.graphics.Rect source = new android.graphics.Rect();
 
@@ -78,6 +90,14 @@ public class GalleryActivity extends Activity {
             if (bitmap == next && region == part) return;
             bitmap = next;
             region = part;
+            invalidate();
+        }
+
+        void compare(Bitmap original, boolean on, int strength, ZoomImageTiles tiles) {
+            this.original = original;
+            comparison = on;
+            this.strength = strength;
+            this.tiles = tiles;
             invalidate();
         }
 
@@ -96,7 +116,22 @@ public class GalleryActivity extends Activity {
             float w = (to - from) * scale, h = bh * scale;
             float x = (getWidth() - w) / 2f, y = (getHeight() - h) / 2f;
             bounds.set(x, y, x + w, y + h);
-            canvas.drawBitmap(bitmap, source, bounds, paint);
+            if (comparison && original != null) {
+                int ow = original.getWidth();
+                source.set(region == 2 ? ow / 2 : 0, 0, region == 1 ? ow / 2 : ow, original.getHeight());
+                canvas.drawBitmap(original, source, bounds, paint);
+                int save = canvas.save();
+                canvas.clipRect(bounds.centerX(), bounds.top, bounds.right, bounds.bottom);
+                source.set(from, 0, to, bh);
+                canvas.drawBitmap(bitmap, source, bounds, paint);
+                canvas.restoreToCount(save);
+            } else canvas.drawBitmap(bitmap, source, bounds, paint);
+            if (tiles != null) tiles.draw(canvas, bounds, region, strength, comparison);
+            if (comparison) {
+                paint.setColor(Color.WHITE);
+                paint.setStrokeWidth(2 / Math.max(1f, getScaleX()));
+                canvas.drawLine(bounds.centerX(), bounds.top, bounds.centerX(), bounds.bottom, paint);
+            }
         }
     }
 
@@ -105,17 +140,54 @@ public class GalleryActivity extends Activity {
         for (RemoteEntry entry : shown) {
             if (MediaPreview.supports(entry)) media.add(entry);
         }
+
         snapshotId = UUID.randomUUID().toString();
         snapshot = media;
         source.startActivity(new Intent(source, GalleryActivity.class).putExtra("id", server.id)
                 .putExtra("path", selected.path).putExtra("query", query).putExtra("snapshot", snapshotId));
     }
 
+    static void openArchive(Activity source, File root, List<RemoteEntry> images) {
+        if (images.isEmpty()) { ArchivePreview.release(root); Ui.toast(source, "압축 파일 안에 이미지가 없어요"); return; }
+        snapshotId = UUID.randomUUID().toString();
+        snapshot = new ArrayList<>(images);
+        try {
+            source.startActivity(new Intent(source, GalleryActivity.class).putExtra("archiveRoot", root.getPath())
+                    .putExtra("path", images.get(0).path).putExtra("manga", true).putExtra("snapshot", snapshotId));
+        } catch (RuntimeException error) {
+            ArchivePreview.release(root);
+            Ui.toast(source, "압축 이미지 갤러리를 시작하지 못했어요");
+        }
+    }
+
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
         Ui.init(this);
-        server = Store.get(this).server(getIntent().getStringExtra("id"));
-        String path = state == null ? getIntent().getStringExtra("path") : state.getString("path");
+        String selectedPath = state == null ? getIntent().getStringExtra("path") : state.getString("path");
+        String path;
+        String archive = state == null ? getIntent().getStringExtra("archiveRoot") : state.getString("archiveRoot");
+        if (archive != null) {
+            try {
+                File root = new File(archive).getCanonicalFile();
+                if (!root.isDirectory() || !root.getParentFile().equals(getCacheDir().getCanonicalFile())
+                        || !root.getName().matches("cbz-[0-9a-f-]{36}")
+                        || selectedPath == null || !new File(selectedPath).getCanonicalPath().startsWith(root.getPath() + File.separator)) {
+                    throw new IOException("압축 이미지 캐시가 삭제됐거나 경로가 올바르지 않아요. 원본을 다시 열어 주세요");
+                }
+                String relative = root.toPath().relativize(new File(selectedPath).getCanonicalFile().toPath()).toString();
+                archiveRoot = ArchivePreview.retain(root);
+                path = new File(archiveRoot, relative).getPath();
+                getIntent().putExtra("archiveRoot", archiveRoot.getPath()).putExtra("path", path);
+                server = Server.local(archiveRoot.getPath());
+                server.id = "archive-" + archiveRoot.getName();
+                server.name = "CBZ 임시 캐시";
+            } catch (IOException error) {
+                Ui.toast(this, error.getMessage()); finish(); return;
+            }
+        } else {
+            server = Store.get(this).server(getIntent().getStringExtra("id"));
+            path = selectedPath;
+        }
         if (server == null || path == null) {
             Ui.toast(this, "미리볼 파일을 찾을 수 없어요");
             finish();
@@ -132,6 +204,24 @@ public class GalleryActivity extends Activity {
         split = savedSplit >= 0 && savedSplit <= 2 ? savedSplit
                 : getSharedPreferences("ferry_reader", MODE_PRIVATE).getInt("gallery_split", 0);
         build();
+        if (archiveRoot != null) {
+            if (snapshotId != null && snapshotId.equals(getIntent().getStringExtra("snapshot"))
+                    && showFolder(snapshot, path)) return;
+            String selected = path;
+            App.io(() -> {
+                try {
+                    List<RemoteEntry> images = ArchivePreview.rebuild(archiveRoot);
+                    App.ui(() -> {
+                        if (!closed && !showFolder(images, selected)) {
+                            status.setText("압축 이미지 캐시가 삭제됐어요. 원본을 다시 열어 주세요");
+                        }
+                    });
+                } catch (IOException error) {
+                    App.ui(() -> { if (!closed) status.setText(error.getMessage()); });
+                }
+            });
+            return;
+        }
         if (snapshotId != null && snapshotId.equals(getIntent().getStringExtra("snapshot"))
                 && showFolder(snapshot, path)) return;
         String query = getIntent().getStringExtra("query");
@@ -203,6 +293,16 @@ public class GalleryActivity extends Activity {
         bar.addView(mangaButton);
         enhancementButton = Ui.barButton(this, "", "화질 보정", v -> cycleEnhancement());
         bar.addView(enhancementButton);
+        comparisonButton = Ui.barButton(this, "비교", "같은 위치에서 좌 원본 우 보정 비교", v -> {
+            if (enhancement == 0) {
+                Ui.toast(this, "화질 보정을 약하게 또는 강하게 선택해 주세요");
+                return;
+            }
+            comparison = !comparison;
+            comparisonButton.setText(comparison ? "좌 원본 | 우 보정" : "비교");
+            if (!files.isEmpty()) showPreviewBitmap(preview(index));
+        });
+        bar.addView(comparisonButton);
         updateModeButtons();
         bar = AdaptiveLayout.readerBar(bar);
         root.addView(bar);
@@ -221,6 +321,11 @@ public class GalleryActivity extends Activity {
         FrameLayout.LayoutParams statusParams = new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER);
         statusParams.bottomMargin = Ui.dp(16);
         page.addView(status, statusParams);
+        detail = Ui.text(this, "", 11, Color.WHITE, false);
+        detail.setPadding(Ui.dp(8), Ui.dp(4), Ui.dp(8), Ui.dp(4));
+        detail.setBackgroundColor(0x99000000);
+        detail.setVisibility(GONE);
+        page.addView(detail, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
         play = Ui.iconButton(this, R.drawable.ic_play, Color.WHITE, "동영상 재생", v -> {
             if (!sliding && !files.isEmpty() && MediaPreview.video(files.get(index))) {
                 InAppStream.open(this, server, files.get(index).path, PLAY_VIDEO, index > 0, index + 1 < files.size());
@@ -254,7 +359,10 @@ public class GalleryActivity extends Activity {
         page.setOnTouchListener((v, event) -> {
             if (sliding) return true;
             if (event.getActionMasked() == android.view.MotionEvent.ACTION_DOWN) image.animate().cancel();
-            return gestures.onTouch(v, event);
+            boolean handled = gestures.onTouch(v, event);
+            image.invalidate();
+            detail.setVisibility(image.getScaleX() > 1.05f && !detail.getText().toString().isEmpty() ? VISIBLE : GONE);
+            return handled;
         });
         root.addView(page, new LinearLayout.LayoutParams(-1, 0, 1));
 
@@ -266,6 +374,7 @@ public class GalleryActivity extends Activity {
         previous.setEnabled(false);
         next.setEnabled(false);
         controls.addView(previous);
+        controls.addView(Ui.barButton(this, "페이지", "썸네일과 번호로 페이지 이동", v -> showPages()));
         controls.addView(new android.view.View(this), new LinearLayout.LayoutParams(0, 0, 1));
         controls.addView(Ui.barButton(this, "전체화면", "전체화면", v -> setFullscreen(true)));
         controls.addView(new android.view.View(this), new LinearLayout.LayoutParams(0, 0, 1));
@@ -292,10 +401,13 @@ public class GalleryActivity extends Activity {
         enhancementButton.setText(label);
         enhancementButton.setContentDescription(label);
         enhancementButton.setVisibility(manga ? VISIBLE : GONE);
+        if (comparisonButton != null) comparisonButton.setVisibility(manga ? VISIBLE : GONE);
     }
 
     private void cycleEnhancement() {
         enhancement = (enhancement + 1) % ENHANCEMENT_LABELS.length;
+        if (enhancement == 0) comparison = false;
+        comparisonButton.setText(comparison ? "좌 원본 | 우 보정" : "비교");
         getSharedPreferences("ferry_reader", MODE_PRIVATE).edit().putInt("gallery_enhancement", enhancement).apply();
         clearEnhancement();
         updateModeButtons();
@@ -334,7 +446,7 @@ public class GalleryActivity extends Activity {
                     return;
                 }
                 enhanced = result;
-                image.show(enhanced, region(index, half));
+                showPreviewBitmap(preview(index));
             });
         });
     }
@@ -459,6 +571,10 @@ public class GalleryActivity extends Activity {
     }
 
     private void showPage() {
+        if (tiles != null) { tiles.close(); tiles = null; }
+        image.compare(null, false, 0, null);
+        detail.setText("");
+        detail.setVisibility(GONE);
         RemoteEntry entry = files.get(index);
         titleBase = baseTitle();
         title.setText(titleBase);
@@ -499,7 +615,7 @@ public class GalleryActivity extends Activity {
         if (bitmap != null) {
             half = Math.max(0, Math.min(half, parts(index) - 1));
             RemoteEntry entry = files.get(index);
-            if (manga && !MediaPreview.video(entry)) {
+            if (archiveRoot == null && manga && !MediaPreview.video(entry)) {
                 new PlaybackHistory(this, PlaybackHistory.MANGA).startFolder(server.id, entry.path, index + 1, half, split);
             }
         }
@@ -520,6 +636,59 @@ public class GalleryActivity extends Activity {
         updateEnhancement(manga && enhancement != 0 && !MediaPreview.video(files.get(index))
                 && loadedPreview != null ? loadedPreview.bitmap : null);
         image.show(enhanced == null ? bitmap : enhanced, region(index, half));
+        boolean imageEntry = !MediaPreview.video(files.get(index));
+        if (imageEntry && bitmap != null && tiles == null) {
+            tiles = new ZoomImageTiles(image, server, files.get(index), message -> {
+                if (closed) return;
+                detail.setText(message);
+                detail.setVisibility(image.getScaleX() > 1.05f ? VISIBLE : GONE);
+            });
+        }
+        image.compare(bitmap, manga && comparison && enhancement != 0,
+                manga && imageEntry ? enhancement : 0, tiles);
+    }
+
+    private void showPages() {
+        if (files.isEmpty() || sliding) return;
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.addView(Ui.button(this, "페이지 번호로 이동", false, v ->
+                ReaderTools.number(this, "페이지 번호", index + 1, 1, files.size(), n -> jumpPage(n - 1))));
+        GridView grid = new GridView(this);
+        grid.setNumColumns(3);
+        grid.setStretchMode(GridView.STRETCH_COLUMN_WIDTH);
+        List<ImageView> thumbnails = new ArrayList<>();
+        grid.setAdapter(new BaseAdapter() {
+            @Override public int getCount() { return files.size(); }
+            @Override public Object getItem(int position) { return files.get(position); }
+            @Override public long getItemId(int position) { return position; }
+            @Override public View getView(int position, View convert, android.view.ViewGroup parent) {
+                LinearLayout cell = convert instanceof LinearLayout ? (LinearLayout) convert : new LinearLayout(GalleryActivity.this);
+                if (cell.getChildCount() == 0) {
+                    cell.setOrientation(LinearLayout.VERTICAL);
+                    ImageView thumb = new ImageView(GalleryActivity.this);
+                    thumb.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                    cell.addView(thumb, new LinearLayout.LayoutParams(-1, Ui.dp(100)));
+                    cell.addView(Ui.text(GalleryActivity.this, "", 12, Color.DKGRAY, false));
+                    thumbnails.add(thumb);
+                }
+                ((TextView) cell.getChildAt(1)).setText((position + 1) + " · " + files.get(position).name);
+                MediaPreview.thumbnail((ImageView) cell.getChildAt(0), server, files.get(position));
+                return cell;
+            }
+        });
+        panel.addView(grid, new LinearLayout.LayoutParams(-1, Ui.dp(340)));
+        android.app.AlertDialog dialog = new android.app.AlertDialog.Builder(this).setTitle("페이지 " + (index + 1) + "/" + files.size())
+                .setView(panel).setNegativeButton("닫기", null).create();
+        grid.setOnItemClickListener((parent, view, position, id) -> { dialog.dismiss(); jumpPage(position); });
+        dialog.setOnDismissListener(d -> { for (ImageView thumbnail : thumbnails) MediaPreview.cancelThumbnail(thumbnail); });
+        dialog.show();
+    }
+
+    private void jumpPage(int position) {
+        if (closed || sliding || position < 0 || position >= files.size()) return;
+        index = position; half = 0;
+        showPage();
     }
 
     private void requestPreview(int position) {
@@ -532,7 +701,8 @@ public class GalleryActivity extends Activity {
             Bitmap bitmap = null;
             String error = null;
             try {
-                bitmap = MediaPreview.load(this, server, entry, MediaPreview.video(entry) ? 640 : 2048,
+                int edge = Runtime.getRuntime().maxMemory() < (192L << 20) ? 1280 : 2048;
+                bitmap = MediaPreview.load(this, server, entry, MediaPreview.video(entry) ? 640 : edge,
                         () -> closed || Math.abs(position - index) > 1);
             } catch (IOException | RuntimeException | OutOfMemoryError e) {
                 if (!(e instanceof RemoteClient.Cancelled)) {
@@ -565,16 +735,36 @@ public class GalleryActivity extends Activity {
         state.putInt("half", half);
         state.putInt("split", split);
         state.putBoolean("manga", manga);
+        if (archiveRoot != null) state.putString("archiveRoot", archiveRoot.getPath());
     }
 
     @Override protected void onDestroy() {
         closed = true;
+        if (tiles != null) tiles.close();
         if (isFinishing() && snapshotId != null && snapshotId.equals(getIntent().getStringExtra("snapshot"))) {
             snapshotId = null;
             snapshot = null;
         }
         if (image != null) image.animate().setUpdateListener(null).cancel();
         previews.shutdownNow();
+        if (archiveRoot != null) {
+            App.drop(server.id);
+            if (isFinishing()) ArchivePreview.release(archiveRoot);
+        }
         super.onDestroy();
+    }
+
+    @Override public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            MediaPreview.trim();
+            loaded.keySet().removeIf(position -> position != index);
+            clearEnhancement();
+            if (tiles != null) { tiles.close(); tiles = null; }
+            if (!files.isEmpty()) {
+                image.show(preview(index), region(index, half));
+                image.compare(null, false, 0, null);
+            }
+        }
     }
 }

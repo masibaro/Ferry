@@ -20,7 +20,7 @@ import java.util.ArrayList;
 import java.util.Set;
 
 @RunWith(RobolectricTestRunner.class)
-@Config(sdk = 34, manifest = "/root/ferry/AndroidManifest.xml", resourceDir = "/root/ferry/res")
+@Config(sdk = 34, manifest = "AndroidManifest.xml", resourceDir = "res")
 public class AdaptiveLayoutTest {
     @Test public void browserMenuCopiesFullFolderPathToAndroidClipboard() throws Exception {
         var controller = Robolectric.buildActivity(BrowserActivity.class, new Intent().putExtra("id", "local")).create();

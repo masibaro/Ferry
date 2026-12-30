@@ -140,4 +140,10 @@ public class LocalClient extends RemoteClient {
 
     @Override
     public void close() {}
+
+    @Override public boolean supportsTimestamps() { return true; }
+
+    @Override public void setModificationTime(String path, long millis) throws IOException {
+        Files.setLastModifiedTime(checked(path, true).toPath(), java.nio.file.attribute.FileTime.fromMillis(millis));
+    }
 }

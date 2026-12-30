@@ -77,6 +77,9 @@ public class PdfActivity extends Activity {
     private boolean multiTouch, cancelSent;
     private volatile int searchId;
     private volatile boolean closed;
+    private String notesKey;
+    private boolean preparingNotes;
+    private int visiblePage;
 
     private final class PageView extends View {
         final int index;
@@ -245,6 +248,13 @@ public class PdfActivity extends Activity {
         bar.addView(Ui.iconButton(this, R.drawable.ic_more, Color.WHITE, "읽기 도구", v ->
                 new Ui.Sheet(this, "읽기 도구", "")
                         .item(R.drawable.ic_search, "PDF에서 찾기", false, this::toggleSearch)
+                        .item(R.drawable.ic_info, "문서 메모 (로컬)", false, this::notes)
+                        .item(R.drawable.ic_info, "책갈피", false, this::bookmarks)
+                        .item(R.drawable.ic_info, "페이지 번호로 이동", false, () -> {
+                            if (!pages.isEmpty()) ReaderTools.number(this, "페이지 번호", visiblePage + 1, 1, pages.size(),
+                                    n -> jumpPage(n - 1));
+                            else Ui.toast(this, "PDF를 먼저 열어 주세요");
+                        })
                         .item(R.drawable.ic_back, "이전 페이지", false, () -> turnPage(-1))
                         .item(R.drawable.ic_chevron, "다음 페이지", false, () -> turnPage(1))
                         .item(R.drawable.ic_info, "전체화면", false, () -> setFullscreen(true)).show()));
@@ -626,6 +636,59 @@ public class PdfActivity extends Activity {
             }
         }
         title.setText(name + "  ·  " + (shown + 1) + "/" + pages.size());
+        visiblePage = shown;
+    }
+
+    private void jumpPage(int target) {
+        if (pages.isEmpty() || target < 0 || target >= pages.size()) { Ui.toast(this, "페이지를 찾을 수 없어요"); return; }
+        if (single) setPage(target);
+        else scroll.scrollTo(0, pages.get(target).getTop());
+        refresh();
+    }
+
+    private void bookmarks() {
+        if (pages.isEmpty()) { Ui.toast(this, "PDF를 먼저 열어 주세요"); return; }
+        ReaderTools.bookmarks(this, getSharedPreferences("ferry_reader", MODE_PRIVATE),
+                ReaderTools.bookmarkKey("pdf", server.id, remotePath), Integer.toString(visiblePage),
+                (visiblePage + 1) + "쪽", value -> {
+                    try { jumpPage(Integer.parseInt(value)); }
+                    catch (NumberFormatException error) { Ui.toast(this, "책갈피를 읽을 수 없어요"); }
+                });
+    }
+
+    private void notes() {
+        if (pages.isEmpty() || file == null) { Ui.toast(this, "PDF를 먼저 열어 주세요"); return; }
+        int here = visiblePage;
+        if (notesKey != null) {
+            ReaderNotes.show(this, notesKey, Integer.toString(here), (here + 1) + "쪽", value -> {
+                try { jumpPage(Integer.parseInt(value)); }
+                catch (NumberFormatException error) { Ui.toast(this, "메모 위치를 읽을 수 없어요"); }
+            });
+            return;
+        }
+        if (preparingNotes) { Ui.toast(this, "메모용 문서 확인 중이에요"); return; }
+        preparingNotes = true;
+        Ui.toast(this, "메모를 원본에 연결하기 위해 전체 PDF를 확인해요");
+        File original = file;
+        RangeFile source = range;
+        searcher.execute(() -> {
+            try {
+                if (source != null) source.fetchAll(() -> closed);
+                String key = ReaderNotes.key("pdf", server.id, remotePath, ReaderNotes.fingerprint(original, () -> closed));
+                App.ui(() -> {
+                    if (closed) return;
+                    preparingNotes = false; notesKey = key;
+                    notes();
+                });
+            } catch (IOException | RuntimeException error) {
+                App.ui(() -> {
+                    if (!closed) {
+                        preparingNotes = false;
+                        Ui.toast(this, "문서 메모를 열 수 없어요 · " + error.getMessage());
+                    }
+                });
+            }
+        });
     }
 
     private void request(PageView view) {

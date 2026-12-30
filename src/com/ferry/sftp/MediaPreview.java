@@ -15,17 +15,18 @@ import com.ferry.sftp.net.RemoteEntry;
 import com.ferry.sftp.net.Server;
 
 import java.io.File;
-import java.io.FileOutputStream;
 import java.io.IOException;
-import java.io.InputStream;
 import java.util.Collections;
+import java.lang.ref.WeakReference;
+import java.util.WeakHashMap;
+import java.util.concurrent.Future;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 
 final class MediaPreview {
-    private static final long IMAGE_LIMIT = 40L * 1024 * 1024;
+    private static final WeakHashMap<ImageView, Future<?>> REQUESTS = new WeakHashMap<>();
     private static final ThreadPoolExecutor THUMBNAILS = new ThreadPoolExecutor(2, 2, 15, TimeUnit.SECONDS,
             new ArrayBlockingQueue<>(64), new ThreadPoolExecutor.DiscardOldestPolicy());
     private static final LruCache<String, Bitmap> CACHE = new LruCache<String, Bitmap>(12 * 1024 * 1024) {
@@ -51,6 +52,8 @@ final class MediaPreview {
     }
 
     static void thumbnail(ImageView view, Server server, RemoteEntry entry) {
+        Future<?> prior = REQUESTS.remove(view);
+        if (prior != null) { prior.cancel(true); THUMBNAILS.purge(); }
         view.setImageDrawable(null);
         view.setVisibility(ImageView.GONE);
         view.setTag(null);
@@ -64,21 +67,39 @@ final class MediaPreview {
         }
 
         Context context = view.getContext().getApplicationContext();
-        THUMBNAILS.execute(() -> {
+        WeakReference<ImageView> target = new WeakReference<>(view);
+        Future<?> request = THUMBNAILS.submit(() -> {
             try {
                 Bitmap bitmap = CACHE.get(key);
                 if (bitmap == null) {
-                    bitmap = load(context, server, entry, 320, () -> false);
+                    bitmap = load(context, server, entry, 320,
+                            () -> Thread.currentThread().isInterrupted() || target.get() == null);
                     CACHE.put(key, bitmap);
                 }
                 Bitmap result = bitmap;
                 App.ui(() -> {
-                    if (key.equals(view.getTag())) show(view, result);
+                    ImageView current = target.get();
+                    if (current != null && key.equals(current.getTag())) {
+                        REQUESTS.remove(current);
+                        show(current, result);
+                    }
                 });
-            } catch (IOException | RuntimeException e) {
+            } catch (IOException | RuntimeException | OutOfMemoryError e) {
                 Log.d("Ferry", "Thumbnail unavailable", e);
             }
         });
+        REQUESTS.put(view, request);
+    }
+
+    static void cancelThumbnail(ImageView view) {
+        Future<?> request = REQUESTS.remove(view);
+        if (request != null) { request.cancel(true); THUMBNAILS.purge(); }
+        view.setTag(null);
+    }
+
+    static void trim() {
+        CACHE.evictAll();
+        OriginalImageCache.trim();
     }
 
     static Bitmap cachedThumbnail(Server server, RemoteEntry entry) {
@@ -86,7 +107,7 @@ final class MediaPreview {
     }
 
     private static String key(Server server, RemoteEntry entry) {
-        return server.id + '\0' + entry.path + '\0' + entry.size + '\0' + entry.mtime;
+        return OriginalImageCache.key(server, entry);
     }
 
     private static void show(ImageView view, Bitmap bitmap) {
@@ -99,24 +120,10 @@ final class MediaPreview {
         if (obsolete.getAsBoolean()) throw new RemoteClient.Cancelled();
         RemoteClient client = App.connected(context, server);
         if (video(entry)) return displayable(videoFrame(client, entry, edge), edge);
-        if (!image(entry) || entry.size > IMAGE_LIMIT) throw new IOException("미리보기 용량 한도를 넘었거나 지원하지 않는 형식이에요");
-        File temp = CacheFiles.temp(context, "preview-", ".image");
-        try {
-            try (InputStream input = client.open(entry.path, 0); FileOutputStream output = new FileOutputStream(temp)) {
-                byte[] buffer = new byte[32 * 1024];
-                long total = 0;
-                int count;
-                while ((count = input.read(buffer)) != -1) {
-                    if (obsolete.getAsBoolean()) throw new RemoteClient.Cancelled();
-                    total += count;
-                    if (total > IMAGE_LIMIT) throw new IOException("이미지가 너무 커서 미리볼 수 없어요");
-                    output.write(buffer, 0, count);
-                }
-            }
+        if (!image(entry)) throw new IOException("지원하지 않는 이미지 형식이에요");
+        try (OriginalImageCache.Lease original = OriginalImageCache.acquire(context, server, entry, obsolete)) {
             if (obsolete.getAsBoolean()) throw new RemoteClient.Cancelled();
-            return displayable(decodeImage(temp, edge), edge);
-        } finally {
-            CacheFiles.remove(temp);
+            return displayable(decodeImage(original.file, edge), edge);
         }
     }
 

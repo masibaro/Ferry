@@ -6,6 +6,8 @@ import android.content.ContextWrapper;
 import android.content.Intent;
 import android.os.Looper;
 
+import com.ferry.sftp.net.RemoteClient;
+
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -23,6 +25,7 @@ import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.Assert.*;
 import static org.robolectric.Shadows.shadowOf;
@@ -62,6 +65,46 @@ public class TransferQueueTest {
         assertTrue(Store.get(context).history().stream().anyMatch(r ->
                 r.name.equals("second") && r.status.equals(Store.Rec.CANCELLED)));
         service.destroy();
+    }
+
+    @Test
+    public void pauseDoesNotBlockACommitGuardAndCancellationWakesNextCheckpoint() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        AtomicInteger publications = new AtomicInteger();
+        AtomicReference<Thread> worker = new AtomicReference<>();
+        CountDownLatch staged = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        CountDownLatch passedCommitGuard = new CountDownLatch(1);
+        Transfers.run(context, "save", "server", t -> {
+            worker.set(Thread.currentThread());
+            staged.countDown();
+            if (!release.await(5, TimeUnit.SECONDS)) throw new IOException("timed out");
+            if (!t.progress(0)) throw new RemoteClient.Cancelled();
+            passedCommitGuard.countDown();
+            t.checkpoint();
+            publications.incrementAndGet();
+        }, null);
+        ServiceController<TransferService> service = startService();
+        try {
+            assertTrue(staged.await(5, TimeUnit.SECONDS));
+            Transfers.Task task = Transfers.active();
+            Transfers.pause(task);
+            release.countDown();
+            // A cancellation-only guard must not wait while a replacement backup is in place.
+            assertTrue(passedCommitGuard.await(5, TimeUnit.SECONDS));
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (worker.get().getState() != Thread.State.WAITING && System.nanoTime() < deadline) Thread.sleep(10);
+            assertEquals(Thread.State.WAITING, worker.get().getState());
+            assertEquals(0, publications.get());
+            Transfers.cancel(task);
+            assertEquals(Store.Rec.CANCELLED, awaitHistory(context, 1).get(0).status);
+            assertEquals(0, publications.get());
+        } finally {
+            release.countDown();
+            Transfers.Task task = Transfers.active();
+            if (task != null) Transfers.resume(task);
+            service.destroy();
+        }
     }
 
     @Test
@@ -158,6 +201,56 @@ public class TransferQueueTest {
         }
         assertNotEquals(recovered.get(0).error, recovered.get(1).error);
         assertEquals(2, reloadStore(context).history().size());
+    }
+
+    @Test
+    public void durableClaimMovesRetryEligibilityToNewAttemptAcrossProcessRestart() {
+        Context context = RuntimeEnvironment.getApplication();
+        Store store = Store.get(context);
+        Store.Rec failed = downloadRecord("old", Store.Rec.FAILED);
+        Store.Rec queued = downloadRecord("new", Store.Rec.QUEUED);
+        assertTrue(store.finishTransfer(failed));
+        assertTrue(store.claimTransferRetry(failed.id, queued));
+        assertFalse(store.claimTransferRetry(failed.id, downloadRecord("duplicate", Store.Rec.QUEUED)));
+
+        List<Store.Rec> records = reloadStore(context).history();
+        assertEquals(2, records.size());
+        assertEquals(queued.id, records.get(0).id);
+        assertEquals(Store.Rec.INTERRUPTED, records.get(0).status);
+        assertTrue(Transfers.canRetry(context, records.get(0)));
+        assertEquals(failed.id, records.get(1).id);
+        assertFalse(Transfers.canRetry(context, records.get(1)));
+    }
+
+    @Test
+    public void failureAfterDisarmingRecoveryCannotReplayDownload() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        Transfers.run(context, "save", "server", t -> {
+            t.recovery("download", "server", "/file", "destination");
+            t.retryWith(ignored -> fail("Should not replay after publication starts"));
+            t.clearRecovery();
+            throw new IOException("publication result unknown");
+        }, null);
+        ServiceController<TransferService> service = startService();
+        try {
+            Store.Rec result = awaitHistory(context, 1).get(0);
+            assertEquals(Store.Rec.FAILED, result.status);
+            assertFalse(Transfers.canRetry(context, result));
+            assertFalse(Transfers.retry(context, result.id));
+        } finally {
+            service.destroy();
+        }
+    }
+
+    private static Store.Rec downloadRecord(String id, String status) {
+        Store.Rec r = new Store.Rec();
+        r.id = id;
+        r.status = status;
+        r.kind = "download";
+        r.serverId = "server";
+        r.path = "/file";
+        r.destination = "destination";
+        return r;
     }
 
     private static Store reloadStore(Context context) {

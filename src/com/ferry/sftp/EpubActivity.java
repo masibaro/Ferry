@@ -28,6 +28,8 @@ import org.json.JSONObject;
 
 import java.io.ByteArrayInputStream;
 import java.io.File;
+import java.io.FileInputStream;
+import java.io.BufferedInputStream;
 import java.io.IOException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -40,6 +42,9 @@ import java.util.regex.Pattern;
 /** EPUB reader: extracts the book to the cache and shows one chapter at a time in a locked-down WebView. */
 public class EpubActivity extends Activity {
     private static final long LIMIT = 200L << 20;
+    static final String CHAPTER_CSP = "default-src 'none'; script-src 'none'; object-src 'none'; connect-src 'none'; "
+            + "frame-src 'none'; base-uri 'none'; form-action 'none'; "
+            + "style-src 'self' file: 'unsafe-inline'; img-src 'self' file: data:; font-src 'self' file: data:";
     private Server server;
     private String path, name;
     private SharedPreferences prefs;
@@ -72,6 +77,7 @@ public class EpubActivity extends Activity {
     private final Runnable track = this::trackAnchor;
     private final Runnable reflow = this::finishReflow;
     private volatile boolean closed;
+    private String notesKey;
 
     private static final class Location {
         final int chapter;
@@ -169,6 +175,7 @@ public class EpubActivity extends Activity {
                 if (closed) return;
                 out = CacheFiles.directory(new File(getCacheDir(), "epub-" + System.nanoTime()));
                 Epub opened = Epub.open(z, out);
+                String noteIdentity = ReaderNotes.key("epub", server.id, path, ReaderNotes.fingerprint(z, () -> closed));
                 long[] weights = new long[opened.spine.size()];
                 long totalBytes = 0;
                 for (int i = 0; i < weights.length; i++) {
@@ -187,6 +194,7 @@ public class EpubActivity extends Activity {
                     chapterBytes = weights;
                     bookBytes = total;
                     book = opened;
+                    notesKey = noteIdentity;
                     loadBar.end();
                     status.setVisibility(View.GONE);
                     show(Location.decode(prefs.getString(key(), "0:0"), book.spine.size()), null, null, false);
@@ -277,7 +285,18 @@ public class EpubActivity extends Activity {
                 if (p != null && p.toLowerCase(java.util.Locale.ROOT).endsWith(".js")) {
                     return new WebResourceResponse("text/plain", "UTF-8", new ByteArrayInputStream(new byte[0]));
                 }
-                if (allowed(r.getUrl())) return null;
+                if (allowed(r.getUrl())) {
+                    File resource = new File(p);
+                    String lower = p.toLowerCase(java.util.Locale.ROOT);
+                    if (book.chapterOf(resource) >= 0 || lower.endsWith(".html") || lower.endsWith(".htm") || lower.endsWith(".xhtml")) {
+                        try { return chapterResponse(resource); }
+                        catch (IOException error) {
+                            android.util.Log.w("Ferry", "Could not serve protected EPUB chapter", error);
+                            return new WebResourceResponse("text/plain", "UTF-8", new ByteArrayInputStream(new byte[0]));
+                        }
+                    }
+                    return null;
+                }
                 return new WebResourceResponse("text/plain", "UTF-8", new ByteArrayInputStream(new byte[0]));
             }
 
@@ -384,9 +403,28 @@ public class EpubActivity extends Activity {
         nav.addView(pageInfo, new LinearLayout.LayoutParams(0, -2, 1));
         nav.addView(Ui.barButton(this, "도구", "읽기 도구", v -> ReaderTools.show(this, ready,
                 this::turn, this::bookmarks, this::search, this::goTo, () -> setFullscreen(true))));
+        nav.addView(Ui.barButton(this, "메모", "문서 메모 (로컬)", v -> notes()));
         root.addView(nav);
         setContentView(root);
         applyTheme();
+    }
+
+    static WebResourceResponse chapterResponse(File file) throws IOException {
+        BufferedInputStream input = new BufferedInputStream(new FileInputStream(file));
+        try {
+            input.mark(2);
+            int first = input.read(), second = input.read();
+            input.reset();
+            String encoding = first == 0xff && second == 0xfe ? "UTF-16LE"
+                    : first == 0xfe && second == 0xff ? "UTF-16BE" : "UTF-8";
+            String mime = file.getName().toLowerCase(java.util.Locale.ROOT).endsWith(".xhtml")
+                    ? "application/xhtml+xml" : "text/html";
+            return new WebResourceResponse(mime, encoding, 200, "OK",
+                    java.util.Collections.singletonMap("Content-Security-Policy", CHAPTER_CSP), input);
+        } catch (IOException | RuntimeException error) {
+            input.close();
+            throw error;
+        }
     }
 
     private void updateDirection() {
@@ -814,6 +852,16 @@ public class EpubActivity extends Activity {
             if (paged && here.pages > 0) label += " · " + here.page + "/" + here.pages + "쪽";
             ReaderTools.bookmarks(this, prefs, ReaderTools.bookmarkKey("epub", server.id, path), here.encode(),
                     label, saved -> show(Location.decode(saved, book.spine.size()), null, null, true));
+        });
+    }
+
+    private void notes() {
+        if (!ready || notesKey == null) { Ui.toast(this, "EPUB을 먼저 열어 주세요"); return; }
+        readLocation(location -> {
+            Location here = location != null ? location : current;
+            if (here == null) { Ui.toast(this, "현재 메모 위치를 읽을 수 없어요"); return; }
+            ReaderNotes.show(this, notesKey, here.encode(), (here.chapter + 1) + "장 · " + progress(here) + "%",
+                    value -> show(Location.decode(value, book.spine.size()), null, null, true));
         });
     }
 

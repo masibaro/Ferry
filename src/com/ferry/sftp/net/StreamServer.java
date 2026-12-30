@@ -12,6 +12,7 @@ import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
@@ -27,6 +28,7 @@ public class StreamServer {
     }
 
     private final Map<String, Item> items = new ConcurrentHashMap<>();
+    private final Set<Socket> connections = ConcurrentHashMap.newKeySet();
     private final Semaphore slots = new Semaphore(MAX_CONNECTIONS);
     private final SecureRandom rnd = new SecureRandom();
     private volatile long lastActivity = System.currentTimeMillis();
@@ -40,9 +42,18 @@ public class StreamServer {
             while (!ss.isClosed()) {
                 try {
                     final Socket c = ss.accept();
+                    if (ss.isClosed()) { c.close(); break; }
                     if (!slots.tryAcquire()) {
                         c.close();
                         continue;
+                    }
+                    synchronized (StreamServer.this) {
+                        if (ss.isClosed()) {
+                            slots.release();
+                            c.close();
+                            continue;
+                        }
+                        connections.add(c);
                     }
                     Thread h = new Thread(() -> handle(c), "stream-conn");
                     h.setDaemon(true);
@@ -63,6 +74,9 @@ public class StreamServer {
             // already closed
         }
         socket = null;
+        for (Socket connection : connections) {
+            try { connection.close(); } catch (IOException ignored) { /* Already closed. */ }
+        }
         items.clear();
     }
 
@@ -103,6 +117,7 @@ public class StreamServer {
 
     private void handle(Socket c) {
         InputStream remote = null;
+        boolean replied = false;
         try {
             c.setSoTimeout(10000);
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
@@ -157,6 +172,7 @@ public class StreamServer {
                 return;
             }
             long len = Math.max(0, to - from + 1);
+            if (!"HEAD".equals(p[0]) && len > 0) remote = it.client.open(it.path, from);
             StringBuilder hdr = new StringBuilder(ranged ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n");
             hdr.append("Content-Type: ").append(it.mime).append("\r\n");
             hdr.append("Accept-Ranges: bytes\r\n");
@@ -164,28 +180,34 @@ public class StreamServer {
             if (ranged) hdr.append("Content-Range: bytes ").append(from).append('-').append(to).append('/').append(size).append("\r\n");
             hdr.append("Connection: close\r\n\r\n");
             out.write(hdr.toString().getBytes(StandardCharsets.ISO_8859_1));
+            replied = true;
             if ("HEAD".equals(p[0]) || len == 0) {
                 out.flush();
                 return;
             }
-            remote = it.client.open(it.path, from);
             byte[] buf = new byte[64 * 1024];
             long left = len;
             while (left > 0) {
                 int n = remote.read(buf, 0, (int) Math.min(buf.length, left));
-                if (n < 0) break;
+                if (n < 0) throw new java.io.EOFException("Remote file ended before the requested range");
                 out.write(buf, 0, n);
                 left -= n;
                 lastActivity = System.currentTimeMillis();
             }
             out.flush();
-        } catch (IOException ignored) {
-            // player closed the connection (seek) - expected
+        } catch (IOException error) {
+            if (!replied && !c.isClosed()) {
+                try {
+                    c.getOutputStream().write(("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n"
+                            + "Connection: close\r\n\r\n").getBytes(StandardCharsets.ISO_8859_1));
+                } catch (IOException closed) { /* The player may have cancelled the request. */ }
+            }
         } finally {
             if (remote != null) {
                 try { remote.close(); } catch (IOException ignored) { /* nothing */ }
             }
             try { c.close(); } catch (IOException ignored) { /* nothing */ }
+            connections.remove(c);
             lastActivity = System.currentTimeMillis();
             slots.release();
         }

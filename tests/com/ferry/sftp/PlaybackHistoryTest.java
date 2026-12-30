@@ -18,7 +18,7 @@ import java.util.ArrayList;
 import static org.junit.Assert.*;
 
 @RunWith(RobolectricTestRunner.class)
-@Config(sdk=34, manifest="/root/ferry/AndroidManifest.xml", resourceDir="/root/ferry/res")
+@Config(sdk=34, manifest="AndroidManifest.xml", resourceDir="res")
 public class PlaybackHistoryTest {
     @Test public void resumeSeeksAndCompletionClearsPosition() throws Exception {
         PlaybackHistory history = new PlaybackHistory(RuntimeEnvironment.getApplication());
@@ -82,5 +82,31 @@ public class PlaybackHistoryTest {
         assertEquals("/book/02.png", manga.entries().get(0).path);
         assertEquals(1, manga.entries().get(0).half);
         assertEquals(2, manga.entries().get(0).split);
+    }
+
+    @Test public void disablingHistoryStopsNewEntriesAndCheckpointsButAllowsClearing() {
+        android.content.Context context = RuntimeEnvironment.getApplication();
+        Store settings = Store.get(context);
+        PlaybackHistory history = new PlaybackHistory(context);
+        history.clear();
+        settings.setPref("privacy_history", 1);
+        history.start("one", "/movie.mp4", 12000);
+        settings.setPref("privacy_history", 0);
+        try {
+            history.checkpoint("one", "/movie.mp4", 24000);
+            history.start("one", "/other.mp4", 1000);
+            new PlaybackHistory(context, PlaybackHistory.READ).startReading("one", "/private.txt", 5, "text");
+            new PlaybackHistory(context, PlaybackHistory.MANGA).startFolder("one", "/private/01.jpg", 1);
+            assertEquals(12000, history.position("one", "/movie.mp4"));
+            assertEquals(1, history.entries().size());
+            assertFalse(new PlaybackHistory(context, PlaybackHistory.READ).entries().stream()
+                    .anyMatch(entry -> entry.path.equals("/private.txt")));
+            assertFalse(new PlaybackHistory(context, PlaybackHistory.MANGA).entries().stream()
+                    .anyMatch(entry -> entry.path.equals("/private/01.jpg")));
+            history.clear();
+            assertTrue(history.entries().isEmpty());
+        } finally {
+            settings.setPref("privacy_history", 1);
+        }
     }
 }

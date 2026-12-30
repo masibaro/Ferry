@@ -17,7 +17,7 @@ import org.robolectric.annotation.Config;
 import java.lang.reflect.Field;
 
 @RunWith(RobolectricTestRunner.class)
-@Config(sdk = 34, manifest = "/root/ferry/AndroidManifest.xml", resourceDir = "/root/ferry/res")
+@Config(sdk = 34, manifest = "AndroidManifest.xml", resourceDir = "res")
 public class EpubSwipeTest {
     @Test public void horizontalSwipesTurnOnePageInFixedDirectionsWithoutTakingBrightnessGestures() throws Exception {
         var controller = Robolectric.buildActivity(EpubActivity.class, new Intent()

@@ -29,9 +29,10 @@ import org.robolectric.RobolectricTestRunner;
 import org.robolectric.RuntimeEnvironment;
 import org.robolectric.annotation.Config;
 import org.robolectric.shadows.ShadowLooper;
+import org.robolectric.android.controller.ServiceController;
 
 @RunWith(RobolectricTestRunner.class)
-@Config(sdk = 34, manifest = "/root/ferry/AndroidManifest.xml", resourceDir = "/root/ferry/res")
+@Config(sdk = 34, manifest = "AndroidManifest.xml", resourceDir = "res")
 public class TextEditorTest {
     @Test public void copiesPastesAndSavesInViewer() throws Exception {
         Server local = Store.get(RuntimeEnvironment.getApplication()).server(Server.LOCAL_ID);
@@ -42,6 +43,7 @@ public class TextEditorTest {
         Files.write(file.toPath(), "hello\r\nworld".getBytes(StandardCharsets.UTF_8));
         var controller = Robolectric.buildActivity(TextActivity.class, new Intent()
                 .putExtra("id", local.id).putExtra("path", file.getPath()).putExtra("name", file.getName())).setup();
+        ServiceController<TransferService> service = null;
         try {
             TextActivity activity = controller.get();
             var loaded = TextActivity.class.getDeclaredField("full");
@@ -73,11 +75,14 @@ public class TextEditorTest {
             assertTrue(editor.onTextContextMenuItem(android.R.id.paste));
             assertEquals("\nworldhello", editor.getText().toString());
             assertTrue(button(activity, "텍스트 파일 저장").performClick());
+            ShadowLooper.idleMainLooper();
+            service = Robolectric.buildService(TransferService.class).create().startCommand(0, 1);
             await(() -> "\nworldhello".equals(loaded.get(activity)));
             assertEquals("\r\nworldhello", Files.readString(file.toPath()));
             activity.onBackPressed();
             assertNull(field.get(activity));
         } finally {
+            if (service != null) service.destroy();
             controller.destroy();
         }
     }
@@ -108,15 +113,19 @@ public class TextEditorTest {
             parcel.recycle();
         }
         var after = Robolectric.buildActivity(TextActivity.class, intent).setup(state);
+        ServiceController<TransferService> service = null;
         try {
             await(() -> field(after.get(), "editor") != null);
             EditText restored = (EditText) field(after.get(), "editor");
             assertEquals(original + "END", restored.getText().toString());
             assertEquals(restored.length(), restored.getSelectionStart());
             assertTrue(button(after.get(), "텍스트 파일 저장").performClick());
+            ShadowLooper.idleMainLooper();
+            service = Robolectric.buildService(TransferService.class).create().startCommand(0, 1);
             await(() -> (original + "END").equals(field(after.get(), "full")));
             assertEquals(original + "END", Files.readString(file.toPath()));
         } finally {
+            if (service != null) service.destroy();
             after.get().finish();
             after.destroy();
         }

@@ -41,11 +41,17 @@ final class Ui {
     private Ui() {}
 
     static void init(Context c) {
-        dark = (c.getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
-                == Configuration.UI_MODE_NIGHT_YES;
+        App.initialize(c);
+        if (c instanceof Activity && Privacy.enabled(c)) {
+            ((Activity) c).getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        }
+        int theme = Store.get(c).pref("theme", 0);
+        dark = theme == 2 || (theme == 0
+                && (c.getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
+                == Configuration.UI_MODE_NIGHT_YES);
         density = c.getResources().getDisplayMetrics().density;
         if (dark) {
-            BG = 0xFF0F0F0E; SURFACE = 0xFF171716; LINE = 0xFF2A2A28; TEXT = 0xFFF1F0EC; SUB = 0xFF8C8982;
+            BG = 0xFF0F0F0E; SURFACE = 0xFF171716; LINE = 0xFF2A2A28; TEXT = 0xFFF1F0EC; SUB = 0xFFABA79F;
             ACCENT = 0xFF3DD6B0; PRIMARY = 0xFFF1F0EC; ON_PRIMARY = 0xFF111111; DANGER = 0xFFFF6B5E; SELECT = 0xFF1B2A26;
         } else {
             BG = 0xFFFAF9F6; SURFACE = 0xFFFFFFFF; LINE = 0xFFE8E6E1; TEXT = 0xFF151515; SUB = 0xFF66635D;
@@ -60,6 +66,7 @@ final class Ui {
     static void window(Activity a) {
         init(a);
         Window w = a.getWindow();
+        if (Privacy.enabled(a)) w.addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         w.setBackgroundDrawable(new ColorDrawable(BG));
         w.setStatusBarColor(BG);
         w.setNavigationBarColor(BG);
@@ -90,7 +97,11 @@ final class Ui {
     }
 
     static TextView text(Context c, CharSequence s, float sp, int color, boolean medium) {
-        TextView t = new TextView(c);
+        TextView t = new TextView(c) {
+            @Override public CharSequence getAccessibilityClassName() {
+                return isClickable() ? android.widget.Button.class.getName() : super.getAccessibilityClassName();
+            }
+        };
         t.setText(s);
         t.setTextSize(sp);
         t.setTextColor(color);
@@ -180,6 +191,12 @@ final class Ui {
         e.setTextColor(TEXT);
         e.setTextSize(16);
         e.setInputType(inputType);
+        e.setMinHeight(dp(48));
+        e.setContentDescription(hint);
+        if ((inputType & InputType.TYPE_MASK_VARIATION) == InputType.TYPE_TEXT_VARIATION_PASSWORD) {
+            e.setSaveEnabled(false);
+            e.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);
+        }
         e.setSingleLine((inputType & InputType.TYPE_TEXT_FLAG_MULTI_LINE) == 0);
         e.setPadding(dp(16), dp(13), dp(16), dp(13));
         e.setBackground(rect(SURFACE, 12, LINE));

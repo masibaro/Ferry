@@ -42,7 +42,7 @@ final class ArchiveFiles {
     private static final int MEMORY_LIMIT_KIB = 64 * 1024;
     private static final String[] SUFFIXES = {
             ".tar.gz", ".tar.bz2", ".tar.xz", ".tgz", ".tbz2", ".tbz", ".txz",
-            ".zip", ".7z", ".tar", ".gz", ".bz2", ".xz"
+            ".zip", ".cbz", ".7z", ".tar", ".gz", ".bz2", ".xz"
     };
 
     private ArchiveFiles() {}
@@ -108,7 +108,7 @@ final class ArchiveFiles {
         Budget budget = new Budget(BYTE_LIMIT, check);
         String type = suffix(name);
         switch (type) {
-            case ".zip":
+            case ".zip": case ".cbz":
                 try (ZipFile zip = openZip(file)) {
                     for (Enumeration<? extends ZipEntry> entries = zip.entries(); entries.hasMoreElements();) {
                         ZipEntry entry = entries.nextElement();
