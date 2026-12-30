@@ -58,7 +58,7 @@ public class GalleryActivity extends Activity {
     private Bitmap enhancementSource, enhanced;
     private LinearLayout bar, controls;
     private TextView mangaButton, directionButton, splitButton, enhancementButton;
-    private TextView comparisonButton, detail;
+    private TextView comparisonButton, detail, fullscreenButton;
     private boolean comparison;
     private ZoomImageTiles tiles;
     private File archiveRoot;
@@ -303,8 +303,7 @@ public class GalleryActivity extends Activity {
             if (!files.isEmpty()) showPreviewBitmap(preview(index));
         });
         bar.addView(comparisonButton);
-        updateModeButtons();
-        bar = AdaptiveLayout.readerBar(bar);
+        bar = AdaptiveLayout.readerBar(bar, AdaptiveLayout.MEDIUM);
         root.addView(bar);
 
         page = new FrameLayout(this);
@@ -376,10 +375,11 @@ public class GalleryActivity extends Activity {
         controls.addView(previous);
         controls.addView(Ui.barButton(this, "페이지", "썸네일과 번호로 페이지 이동", v -> showPages()));
         controls.addView(new android.view.View(this), new LinearLayout.LayoutParams(0, 0, 1));
-        controls.addView(Ui.barButton(this, "전체화면", "전체화면", v -> setFullscreen(true)));
+        fullscreenButton = Ui.barButton(this, "전체화면", "전체화면", v -> setFullscreen(true));
+        controls.addView(fullscreenButton);
         controls.addView(new android.view.View(this), new LinearLayout.LayoutParams(0, 0, 1));
         controls.addView(next);
-        updateNavLabels();
+        updateModeButtons();
         root.addView(controls);
         setContentView(root);
     }
@@ -452,8 +452,11 @@ public class GalleryActivity extends Activity {
     }
 
     private void updateNavLabels() {
-        if (previous != null) previous.setContentDescription(manga ? "이전 페이지" : "이전 파일");
-        if (next != null) next.setContentDescription(manga ? "다음 페이지" : "다음 파일");
+        previous.setContentDescription(manga ? "이전 페이지" : "이전 파일");
+        next.setContentDescription(manga ? "다음 페이지" : "다음 파일");
+        previous.setVisibility(manga ? GONE : VISIBLE);
+        next.setVisibility(manga ? GONE : VISIBLE);
+        fullscreenButton.setVisibility(manga ? GONE : VISIBLE);
     }
 
     // Right-to-left manga puts the next page on the left of the current one.

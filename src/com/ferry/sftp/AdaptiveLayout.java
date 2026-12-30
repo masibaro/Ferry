@@ -35,6 +35,10 @@ final class AdaptiveLayout {
     }
 
     static LinearLayout readerBar(LinearLayout heading) {
+        return readerBar(heading, 400);
+    }
+
+    static LinearLayout readerBar(LinearLayout heading, int compactWidthDp) {
         Context context = heading.getContext();
         LinearLayout actions = new LinearLayout(context);
         actions.setGravity(Gravity.CENTER_VERTICAL | Gravity.END);
@@ -49,7 +53,7 @@ final class AdaptiveLayout {
         scroll.addView(actions, new FrameLayout.LayoutParams(-2, -2));
         LinearLayout bar = new LinearLayout(context) {
             @Override protected void onMeasure(int widthSpec, int heightSpec) {
-                boolean compact = MeasureSpec.getSize(widthSpec) < pixels(context, 400);
+                boolean compact = MeasureSpec.getSize(widthSpec) < pixels(context, compactWidthDp);
                 setOrientation(compact ? VERTICAL : HORIZONTAL);
                 LayoutParams title = (LayoutParams) heading.getLayoutParams();
                 title.width = compact ? -1 : 0;
