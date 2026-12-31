@@ -1281,6 +1281,8 @@ public class BrowserActivity extends Activity {
             toggle(e);
         } else if (e.dir) {
             go(e.path);
+        } else if (e.name.toLowerCase(Locale.ROOT).endsWith(".apk")) {
+            sendToApps(java.util.Collections.singletonList(e), true);
         } else if (MediaPreview.supports(e)) {
             GalleryActivity.open(this, server, e, query, shown);
         } else if (isPdf(e)) {
@@ -2518,7 +2520,11 @@ public class BrowserActivity extends Activity {
     }
 
     private void sendToApps(final List<RemoteEntry> items) {
-        runTask("공유 준비", t -> {
+        sendToApps(items, false);
+    }
+
+    private void sendToApps(final List<RemoteEntry> items, boolean install) {
+        runTask(install ? "APK 설치 준비" : "공유 준비", t -> {
             RemoteClient c = App.connected(this, server);
             File base = ShareProvider.root(this);
             CacheFiles.clearExpiredShares(base);
@@ -2546,12 +2552,32 @@ public class BrowserActivity extends Activity {
                 t.checkpoint();
                 java.nio.file.Files.setLastModifiedTime(dir.toPath(), java.nio.file.attribute.FileTime.fromMillis(System.currentTimeMillis()));
                 complete = true;
-                App.ui(() -> launchSend(uris, items.size() == 1 ? Paths.mime(items.get(0).name) : "*/*"));
+                App.ui(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    if (install) launchInstaller(uris.get(0));
+                    else launchSend(uris, items.size() == 1 ? Paths.mime(items.get(0).name) : "*/*");
+                });
             } finally {
                 if (complete) CacheFiles.release(dir);
                 else CacheFiles.remove(dir);
             }
         }, false);
+    }
+
+    private void launchInstaller(Uri uri) {
+        Intent install = new Intent(Intent.ACTION_INSTALL_PACKAGE)
+                .setDataAndType(uri, "application/vnd.android.package-archive")
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        install.setClipData(ClipData.newRawUri("APK", uri));
+        try {
+            startActivity(install);
+        } catch (android.content.ActivityNotFoundException error) {
+            android.util.Log.w("Ferry", "Package installer unavailable", error);
+            Ui.toast(this, "APK를 설치할 수 있는 시스템 앱이 없어요");
+        } catch (SecurityException error) {
+            android.util.Log.w("Ferry", "Package installation denied", error);
+            Ui.toast(this, "설정에서 Ferry의 ‘출처를 알 수 없는 앱 설치’를 허용해 주세요");
+        }
     }
 
     private void launchSend(ArrayList<Uri> uris, String mime) {

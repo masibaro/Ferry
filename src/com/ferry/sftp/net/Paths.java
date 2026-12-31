@@ -74,6 +74,7 @@ public final class Paths {
             case "heif": return "image/heif";
             case "bmp": return "image/bmp";
             case "pdf": return "application/pdf";
+            case "apk": return "application/vnd.android.package-archive";
             case "txt": case "log": case "md": case "conf": case "ini": case "sh": case "json": case "xml": case "yml": case "yaml":
                 return "text/plain";
             case "html": case "htm": return "text/html";
