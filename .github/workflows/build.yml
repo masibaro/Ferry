@@ -1,6 +1,7 @@
 name: Build APK
 
 on:
+  pull_request:
   push:
     branches: [main]
   workflow_dispatch:
@@ -13,12 +14,14 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build:
+  validate:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - name: Check out source
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Set up Java 17
         uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
@@ -26,18 +29,6 @@ jobs:
           distribution: temurin
           java-version: '17'
           cache: maven
-
-      - name: Require stable release signing
-        shell: bash
-        env:
-          FERRY_KEYSTORE_BASE64: ${{ secrets.FERRY_KEYSTORE_BASE64 }}
-          FERRY_KS_PASS: ${{ secrets.FERRY_KS_PASS }}
-        run: |
-          set -euo pipefail
-          if [ -z "$FERRY_KEYSTORE_BASE64" ] || [ -z "$FERRY_KS_PASS" ]; then
-            echo "::error::Release builds require FERRY_KEYSTORE_BASE64 and FERRY_KS_PASS secrets. A temporary key would break APK updates."
-            exit 1
-          fi
 
       - name: Install Android build tools
         shell: bash
@@ -56,34 +47,15 @@ jobs:
         shell: bash
         run: bash setup-build.sh
 
-      - name: Prepare signing key
+      - name: Build unsigned APK
         shell: bash
-        env:
-          FERRY_KEYSTORE_BASE64: ${{ secrets.FERRY_KEYSTORE_BASE64 }}
-          FERRY_KS_PASS: ${{ secrets.FERRY_KS_PASS }}
-          FERRY_KEY_ALIAS: ${{ secrets.FERRY_KEY_ALIAS }}
-        run: |
-          set -euo pipefail
-          umask 077
-          mkdir -p .ferry-signing
-          printf '%s' "$FERRY_KEYSTORE_BASE64" | base64 --decode > .ferry-signing/release.p12
-          keytool -list -keystore .ferry-signing/release.p12 \
-            -storepass:env FERRY_KS_PASS -alias "${FERRY_KEY_ALIAS:-ferry}" >/dev/null
-          echo "FERRY_KEYSTORE=$GITHUB_WORKSPACE/.ferry-signing/release.p12" >> "$GITHUB_ENV"
-
-      - name: Build APK
-        shell: bash
-        env:
-          FERRY_KEY_ALIAS: ${{ secrets.FERRY_KEY_ALIAS }}
-          FERRY_KS_PASS: ${{ secrets.FERRY_KS_PASS }}
-          FERRY_KEY_PASS: ${{ secrets.FERRY_KEY_PASS }}
         run: |
           set -euo pipefail
           export JAVA17="$JAVA_HOME/bin"
-          export FERRY_KEY_ALIAS="${FERRY_KEY_ALIAS:-ferry}"
           export VERSION_CODE="$((1000 + GITHUB_RUN_NUMBER))"
           export VERSION_NAME="1.40.0"
-          bash build.sh
+          bash build.sh --unsigned
+          (cd build && sha256sum app-aligned.apk > app-aligned.apk.sha256)
 
       - name: Run portable Robolectric tests
         shell: bash
@@ -98,20 +70,91 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
+      - name: Upload validated signing input
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: Ferry-unsigned-${{ github.run_number }}
+          path: |
+            build/app-aligned.apk
+            build/app-aligned.apk.sha256
+            build/provenance.txt
+            build/dependencies.sha256
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 3
+
+  sign:
+    needs: validate
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    permissions: {}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Set up Java 17
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install APK signing tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          set +o pipefail
+          yes | "$SDKMANAGER" --licenses >/dev/null
+          status=${PIPESTATUS[1]}
+          set -o pipefail
+          [ "$status" -eq 0 ]
+          "$SDKMANAGER" "build-tools;35.0.0"
+          echo "$ANDROID_HOME/build-tools/35.0.0" >> "$GITHUB_PATH"
+
+      - name: Download validated signing input
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: Ferry-unsigned-${{ github.run_number }}
+          path: release
+
+      - name: Sign and verify APK
+        shell: bash
+        working-directory: release
+        env:
+          FERRY_KEYSTORE_BASE64: ${{ secrets.FERRY_KEYSTORE_BASE64 }}
+          FERRY_KS_PASS: ${{ secrets.FERRY_KS_PASS }}
+          FERRY_KEY_ALIAS: ${{ secrets.FERRY_KEY_ALIAS }}
+          FERRY_KEY_PASS: ${{ secrets.FERRY_KEY_PASS }}
+        run: |
+          set -euo pipefail
+          if [ -z "$FERRY_KEYSTORE_BASE64" ] || [ -z "$FERRY_KS_PASS" ]; then
+            echo "::error::Release builds require FERRY_KEYSTORE_BASE64 and FERRY_KS_PASS secrets. A temporary key would break APK updates."
+            exit 1
+          fi
+          sha256sum -c app-aligned.apk.sha256
+          umask 077
+          mkdir .signing
+          trap 'rm -rf .signing' EXIT
+          printf '%s' "$FERRY_KEYSTORE_BASE64" | base64 --decode > .signing/release.p12
+          unset FERRY_KEYSTORE_BASE64
+          alias_name="${FERRY_KEY_ALIAS:-ferry}"
+          export FERRY_KEY_PASS="${FERRY_KEY_PASS:-$FERRY_KS_PASS}"
+          keytool -list -keystore .signing/release.p12 \
+            -storepass:env FERRY_KS_PASS -alias "$alias_name" >/dev/null
+          apksigner sign --ks .signing/release.p12 --ks-key-alias "$alias_name" \
+            --ks-pass env:FERRY_KS_PASS --key-pass env:FERRY_KEY_PASS --out Ferry.apk app-aligned.apk
+          apksigner verify --verbose --print-certs Ferry.apk > signing-certificate.txt
+          printf 'apksigner=%s\n' "$(apksigner version)" >> provenance.txt
+          sha256sum Ferry.apk > Ferry.apk.sha256
+
       - name: Upload verified APK and provenance
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: Ferry-apk-${{ github.run_number }}
           path: |
-            build/Ferry.apk
-            build/Ferry.apk.sha256
-            build/provenance.txt
-            build/dependencies.sha256
-            build/signing-certificate.txt
+            release/Ferry.apk
+            release/Ferry.apk.sha256
+            release/provenance.txt
+            release/dependencies.sha256
+            release/signing-certificate.txt
           if-no-files-found: error
           retention-days: 30
-
-      - name: Remove signing material
-        if: always()
-        shell: bash
-        run: rm -rf .ferry-signing
