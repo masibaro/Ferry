@@ -99,8 +99,13 @@ public class SettingsUpgradeTest {
         backup.put("version", 3);
         assertThrows(IOException.class, () -> store.importServers(new ByteArrayInputStream(
                 backup.toString().getBytes(StandardCharsets.UTF_8))));
-        context.getSharedPreferences("ferry", 0).edit().putString("favs", "{broken").commit();
-        assertThrows(org.json.JSONException.class, () -> store.exportSettings());
+        var prefs = context.getSharedPreferences("ferry", 0);
+        prefs.edit().putString("favs", "{broken").commit();
+        try {
+            assertThrows(org.json.JSONException.class, () -> store.exportSettings());
+        } finally {
+            prefs.edit().remove("favs").commit();
+        }
     }
 
     @Test public void oldProfilesPreserveLegacyRsaButNewProfilesDisableIt() throws Exception {

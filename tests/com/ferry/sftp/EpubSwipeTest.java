@@ -83,7 +83,9 @@ public class EpubSwipeTest {
             field("chapterBytes").set(reader, new long[]{100});
             field("chapter").setInt(reader, 0);
             WebView web = (WebView) field("web").get(reader);
-            web.layout(0, 0, 500, 800);
+            // Robolectric's WebView provider does not set the frame during layout.
+            web.setRight(500);
+            web.setBottom(800);
             field("ready").setBoolean(reader, true);
             field("pageFinished").setBoolean(reader, true);
             var toc = EpubActivity.class.getDeclaredMethod("toc");
@@ -96,8 +98,9 @@ public class EpubSwipeTest {
             assertEquals(0, field("chapter").getInt(reader));
             assertEquals("본문", field("targetFragment").get(reader));
             Shadows.shadowOf(Looper.getMainLooper()).idleFor(64, TimeUnit.MILLISECONDS);
-            assertTrue(Shadows.shadowOf(web).getLastEvaluatedJavascript()
-                    .contains("document.getElementById(" + JSONObject.quote("본문") + ")"));
+            String script = Shadows.shadowOf(web).getLastEvaluatedJavascript();
+            assertNotNull("TOC navigation did not dispatch JavaScript", script);
+            assertTrue(script.contains("document.getElementById(" + JSONObject.quote("본문") + ")"));
         } finally {
             controller.pause().stop().destroy();
             CacheFiles.remove(fixture);
