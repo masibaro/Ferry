@@ -2136,7 +2136,10 @@ public class BrowserActivity extends Activity {
             RemoteClient sc = same ? dst : App.connected(this, src);
             String destCanonical = same ? dst.canonicalDirectory(dest) : dest;
             boolean rename = cut && same;
-            if (!rename) {
+            if (!cut) {
+                t.total = FileOperations.knownCopySize(items,
+                        e -> policy == FileOperations.Conflict.SKIP && approved.containsKey(e.name), t::checkpoint);
+            } else if (!rename) {
                 t.current = "분석 중…";
                 for (RemoteEntry e : items) t.total += sizeOf(sc, e, t);
             }

@@ -21,15 +21,80 @@ import org.robolectric.annotation.Config;
 import org.robolectric.shadows.ShadowDialog;
 import org.robolectric.shadows.ShadowLooper;
 import org.robolectric.shadows.ShadowVideoView;
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.lang.reflect.Field;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import static org.junit.Assert.*;
 
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk=34, manifest="AndroidManifest.xml", resourceDir="res")
 public class PlaybackHistoryTest {
+    @Test public void videoIsConfiguredWhileSubtitleDirectoryIsStillLoading() throws Exception {
+        Store store = Store.get(RuntimeEnvironment.getApplication());
+        Server profile = new Server();
+        profile.host = "fixture.invalid";
+        store.saveServer(profile);
+        CountDownLatch listing = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        byte[] caption = "1\n00:00:00,000 --> 00:00:02,000\nFixture\n".getBytes(StandardCharsets.UTF_8);
+        cacheMediaClient(profile.id, new LocalClient(".") {
+            @Override public RemoteEntry stat(String path) {
+                return new RemoteEntry("movie.mp4", path, false);
+            }
+
+            @Override public List<RemoteEntry> list(String path) throws IOException {
+                listing.countDown();
+                try {
+                    if (!release.await(10, TimeUnit.SECONDS)) throw new IOException("Fixture timed out");
+                } catch (InterruptedException error) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException(error);
+                }
+                RemoteEntry subtitle = new RemoteEntry("movie.ko.srt", "/movie.ko.srt", false);
+                subtitle.size = caption.length;
+                return List.of(subtitle);
+            }
+
+            @Override public InputStream open(String path, long offset) throws IOException {
+                if (!"/movie.ko.srt".equals(path) || offset != 0) throw new IOException("Unexpected fixture read");
+                return new ByteArrayInputStream(caption);
+            }
+        });
+        Intent intent = new Intent().putExtra(InAppStream.SERVER, profile.id).putExtra(InAppStream.PATH, "/movie.mp4");
+        boolean streamsLeaked;
+        try (var controller = Robolectric.buildActivity(PlayerActivity.class, intent).setup()) {
+            PlayerActivity activity = controller.get();
+            awaitStream(activity, null);
+            assertTrue(listing.await(3, TimeUnit.SECONDS));
+            VideoView video = (VideoView) playerField(activity, "video");
+            assertNotNull(Shadows.shadowOf(video).getOnPreparedListener());
+            View subtitles = (View) playerField(activity, "subtitleButton");
+            assertEquals(View.GONE, subtitles.getVisibility());
+            release.countDown();
+            for (int i = 0; i < 150 && subtitles.getVisibility() != View.VISIBLE; i++) {
+                ShadowLooper.idleMainLooper();
+                if (subtitles.getVisibility() != View.VISIBLE) Thread.sleep(20);
+            }
+            assertEquals(View.VISIBLE, subtitles.getVisibility());
+            assertArrayEquals(new String[]{"movie.ko.srt"}, (String[]) playerField(activity, "subNames"));
+            assertEquals(0, playerField(activity, "subIndex"));
+        } finally {
+            release.countDown();
+            streamsLeaked = App.STREAMS.hasItems();
+            App.STREAMS.stop();
+            App.drop(profile.id);
+            store.deleteServer(profile.id);
+        }
+        assertFalse("Playback leaked stream registrations", streamsLeaked);
+    }
+
     @Test public void expiredAndRestoredPlaybackResolveFreshStreamsAndKeepTheResumePosition() throws Exception {
         PlaybackHistory history = new PlaybackHistory(RuntimeEnvironment.getApplication());
         Store store = Store.get(RuntimeEnvironment.getApplication());
@@ -96,18 +161,22 @@ public class PlaybackHistoryTest {
         }
     }
 
-    @SuppressWarnings("unchecked")
     private static void cacheMediaClient(String id) throws Exception {
+        cacheMediaClient(id, new LocalClient(".") {
+            @Override public RemoteEntry stat(String path) {
+                return "/movie.mp4".equals(path) ? new RemoteEntry("movie.mp4", path, false) : null;
+            }
+
+            @Override public List<RemoteEntry> list(String path) { return List.of(); }
+        });
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void cacheMediaClient(String id, RemoteClient client) throws Exception {
         Field field = App.class.getDeclaredField("CLIENTS");
         field.setAccessible(true);
         synchronized (App.class) {
-            ((Map<String, RemoteClient>) field.get(null)).put(id, new LocalClient(".") {
-                @Override public RemoteEntry stat(String path) {
-                    return "/movie.mp4".equals(path) ? new RemoteEntry("movie.mp4", path, false) : null;
-                }
-
-                @Override public List<RemoteEntry> list(String path) { return List.of(); }
-            });
+            ((Map<String, RemoteClient>) field.get(null)).put(id, client);
         }
     }
 

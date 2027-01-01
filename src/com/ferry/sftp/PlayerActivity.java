@@ -285,10 +285,6 @@ public class PlayerActivity extends Activity {
         }
         stream = source;
         titleView.setText(source.title);
-        subNames = source.subtitleNames;
-        subUrls = source.subtitleUrls;
-        subtitleButton.setVisibility(subUrls.length > 0 ? View.VISIBLE : View.GONE);
-        if (source.subtitleError) Ui.toast(this, "같은 폴더의 자막을 모두 확인하지 못했어요");
         try {
             startForegroundService(new Intent(this, KeepAliveService.class));
         } catch (IllegalStateException | SecurityException e) {
@@ -369,10 +365,32 @@ public class PlayerActivity extends Activity {
             return true;
         });
         video.setVideoURI(Uri.parse(source.url));
-        if (stream == source && subUrls.length > 0) {
-            int index = subtitleChoice == null ? preferredSubtitle() : java.util.Arrays.asList(subNames).indexOf(subtitleChoice);
-            selectSubtitle(index);
-        }
+        if (stream == source) loadSubtitles(request, source);
+    }
+
+    private void loadSubtitles(int request, InAppStream.Source source) {
+        App.io(() -> {
+            try {
+                InAppStream.Subtitles found = source.loadSubtitles();
+                if (found == null) return;
+                App.ui(() -> {
+                    if (!isCurrentStream(request) || stream != source) return;
+                    subNames = found.names;
+                    subUrls = found.urls;
+                    subtitleButton.setVisibility(View.VISIBLE);
+                    int index = subtitleChoice == null ? preferredSubtitle()
+                            : java.util.Arrays.asList(subNames).indexOf(subtitleChoice);
+                    selectSubtitle(index);
+                });
+            } catch (IOException | RuntimeException e) {
+                android.util.Log.w("Ferry", "Unable to prepare streaming subtitles", e);
+                App.ui(() -> {
+                    if (isCurrentStream(request) && stream == source) {
+                        Ui.toast(this, "같은 폴더의 자막을 모두 확인하지 못했어요");
+                    }
+                });
+            }
+        });
     }
 
     static String playbackError(int what, int extra) {

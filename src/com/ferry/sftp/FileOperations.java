@@ -17,6 +17,7 @@ import java.util.Locale;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 
 /** File plans are validated before touching data; conflicting changes never become overwrite consent. */
 final class FileOperations {
@@ -197,6 +198,19 @@ final class FileOperations {
                 throw new IOException("새 이름이 이미 있어요: " + item.target);
             }
         }
+    }
+
+    static long knownCopySize(List<RemoteEntry> entries, Predicate<RemoteEntry> skip, Check check)
+            throws IOException {
+        long total = 0;
+        for (RemoteEntry entry : entries) {
+            check.run();
+            if (skip.test(entry)) continue;
+            if (entry.dir || entry.link || entry.size < 0) return -1;
+            if (Long.MAX_VALUE - total < entry.size) throw new IOException("전송 크기의 합이 너무 커요");
+            total += entry.size;
+        }
+        return total;
     }
 
     static long size(RemoteClient client, RemoteEntry e, Check check) throws IOException {

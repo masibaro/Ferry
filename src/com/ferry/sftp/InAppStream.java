@@ -12,6 +12,7 @@ import com.ferry.sftp.net.Subs;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 import java.util.function.BooleanSupplier;
@@ -36,20 +37,48 @@ final class InAppStream {
 
     static final class Source implements AutoCloseable {
         final String title, url;
-        final String[] subtitleNames, subtitleUrls;
-        final boolean subtitleError;
+        private final RemoteClient client;
+        private final RemoteEntry media;
+        private final StreamServer.Registration registration;
+        private volatile boolean closed;
+        private Subtitles subtitles;
+
+        Source(RemoteClient client, RemoteEntry media, StreamServer.Registration registration) {
+            this.client = client;
+            this.media = media;
+            this.registration = registration;
+            title = media.name;
+            url = registration.url(0);
+        }
+
+        Subtitles loadSubtitles() throws IOException {
+            if (closed) return null;
+            List<RemoteEntry> entries = findSubtitles(client, media);
+            synchronized (this) {
+                if (closed || entries.isEmpty()) return null;
+                if (subtitles == null) subtitles = new Subtitles(entries, App.STREAMS.registerGroup(client, entries));
+                return subtitles;
+            }
+        }
+
+        @Override public synchronized void close() {
+            closed = true;
+            if (subtitles != null) subtitles.close();
+            registration.close();
+        }
+    }
+
+    static final class Subtitles implements AutoCloseable {
+        final String[] names, urls;
         private final StreamServer.Registration registration;
 
-        Source(List<RemoteEntry> entries, StreamServer.Registration registration, boolean subtitleError) {
+        Subtitles(List<RemoteEntry> entries, StreamServer.Registration registration) {
             this.registration = registration;
-            this.subtitleError = subtitleError;
-            title = entries.get(0).name;
-            url = registration.url(0);
-            subtitleNames = new String[entries.size() - 1];
-            subtitleUrls = new String[subtitleNames.length];
-            for (int i = 0; i < subtitleNames.length; i++) {
-                subtitleNames[i] = entries.get(i + 1).name;
-                subtitleUrls[i] = registration.url(i + 1);
+            names = new String[entries.size()];
+            urls = new String[names.length];
+            for (int i = 0; i < names.length; i++) {
+                names[i] = entries.get(i).name;
+                urls[i] = registration.url(i);
             }
         }
 
@@ -73,27 +102,19 @@ final class InAppStream {
             if (media.dir) throw new IOException("폴더는 재생할 수 없어요");
         }
         if (cancelled.getAsBoolean()) return null;
-        List<RemoteEntry> entries = new ArrayList<>();
-        entries.add(media);
-        boolean subtitleError = false;
-        try {
-            findSubtitles(client, media, entries);
-        } catch (IOException e) {
-            subtitleError = true;
-            android.util.Log.w("Ferry", "Unable to prepare streaming subtitles", e);
-        }
-        if (cancelled.getAsBoolean()) return null;
-        return new Source(entries, App.STREAMS.registerGroup(client, entries), subtitleError);
+        return new Source(client, media, App.STREAMS.registerGroup(client, Collections.singletonList(media)));
     }
 
-    private static void findSubtitles(RemoteClient client, RemoteEntry media, List<RemoteEntry> entries) throws IOException {
+    private static List<RemoteEntry> findSubtitles(RemoteClient client, RemoteEntry media) throws IOException {
+        List<RemoteEntry> entries = new ArrayList<>();
         int dot = media.name.lastIndexOf('.');
         String base = (dot > 0 ? media.name.substring(0, dot) : media.name).toLowerCase(Locale.ROOT);
         for (RemoteEntry file : client.list(Paths.parent(media.path))) {
             if (file.dir || !Subs.isSubtitle(file.name)
                     || !file.name.toLowerCase(Locale.ROOT).startsWith(base + ".")) continue;
             entries.add(file);
-            if (entries.size() == 33) break;
+            if (entries.size() == 32) break;
         }
+        return entries;
     }
 }

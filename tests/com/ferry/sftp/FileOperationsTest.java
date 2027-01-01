@@ -17,6 +17,15 @@ import java.util.UUID;
 import static org.junit.Assert.*;
 
 public class FileOperationsTest {
+    @Test public void copyUsesKnownFileSizesButDoesNotNeedAFolderTotal() throws Exception {
+        RemoteEntry directory = new RemoteEntry("folder", "/folder", true);
+        RemoteEntry file = new RemoteEntry("file", "/file", false);
+        file.size = 617;
+        List<RemoteEntry> selection = Arrays.asList(file, directory);
+        assertEquals(-1, FileOperations.knownCopySize(selection, e -> false, () -> {}));
+        assertEquals(617, FileOperations.knownCopySize(selection, e -> e == directory, () -> {}));
+    }
+
     @Test public void naturalSortHandlesPagesLargeNumbersAndDirectories() {
         List<RemoteEntry> pages = new ArrayList<>();
         for (String name : new String[]{"page10.jpg", "page2.jpg", "page1.jpg", "page0002.jpg",

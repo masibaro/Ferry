@@ -624,7 +624,11 @@ public class DualPaneActivity extends Activity {
             src.connect();
             task.checkpoint();
             if (dst != src) dst.connect();
-            if (!plan.move || !plan.sameServer) {
+            if (!plan.move) {
+                task.total = FileOperations.knownCopySize(plan.entries,
+                        entry -> policy == FileOperations.Conflict.SKIP && plan.conflicts.containsKey(entry.name),
+                        task::checkpoint);
+            } else if (!plan.sameServer) {
                 task.current = "폴더 분석 중…";
                 for (RemoteEntry entry : plan.entries) {
                     if (policy == FileOperations.Conflict.SKIP && plan.conflicts.containsKey(entry.name)) continue;

@@ -42,7 +42,7 @@ final class Transfers {
         static final class FileBatch {
             final List<String> paths = new ArrayList<>();
             final int limit;
-            int count;
+            volatile int count;
 
             FileBatch(int limit) { this.limit = limit; }
 
@@ -146,6 +146,8 @@ final class Transfers {
             long bytes = done, size = total;
             if (size > 0) sub = join(sub, Ui.size(bytes) + " / " + Ui.size(size));
             else if (bytes > 0) sub = join(sub, Ui.size(bytes));
+            int files = completed.count;
+            if (size == -1 && files > 0) sub = join(sub, files + "개 파일 완료");
             if (cancel) return join(sub, "취소 요청됨");
             if (paused) return join(sub, waitingForResume ? "일시 중지됨" : "일시 중지 요청됨");
             double rate = sampleRate(bytes, SystemClock.elapsedRealtime());
