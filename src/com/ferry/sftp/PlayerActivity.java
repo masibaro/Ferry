@@ -12,6 +12,7 @@ import android.content.IntentFilter;
 import android.content.res.ColorStateList;
 import android.content.res.Configuration;
 import android.graphics.Color;
+import android.graphics.Insets;
 import android.graphics.Point;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.Icon;
@@ -24,9 +25,9 @@ import android.util.Rational;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.WindowInsets;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
-import android.widget.MediaController;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.SeekBar;
@@ -61,7 +62,12 @@ public class PlayerActivity extends Activity {
     private VideoView video;
     private TextView subView;
     private LinearLayout topBar;
-    private MediaController controller;
+    private LinearLayout controls;
+    private FrameLayout playPause;
+    private SeekBar timeline;
+    private TextView elapsed, durationLabel;
+    private boolean scrubbing;
+    private int displayedSecond = -1;
     private ProgressBar spin;
     private TextView titleView;
     private View subtitleButton;
@@ -125,10 +131,14 @@ public class PlayerActivity extends Activity {
         @Override
         public void run() {
             updateSubtitle();
+            if (controls.getVisibility() == View.VISIBLE && !scrubbing) updateControls();
             App.uiDelayed(this, 100);
         }
     };
     private final Runnable hideBar = () -> topBar.setVisibility(View.GONE);
+    private final Runnable hideControls = () -> {
+        if (!scrubbing) hidePlaybackControls();
+    };
     private final Runnable playbackTick = new Runnable() {
         @Override public void run() {
             savePlaybackPosition();
@@ -203,8 +213,8 @@ public class PlayerActivity extends Activity {
         };
         gestures = new MediaGestures(gestureArea, video, paging, () -> {
             if (!prepared) return;
-            if (controller.isShowing()) controller.hide();
-            else controller.show();
+            if (controls.getVisibility() == View.VISIBLE) hidePlaybackControls();
+            else showPlaybackControls();
         });
         gestureArea.setOnTouchListener(gestures);
         root.addView(gestureArea, new FrameLayout.LayoutParams(-1, -1));
@@ -265,11 +275,8 @@ public class PlayerActivity extends Activity {
         speedButton.setContentDescription("재생 속도 선택");
         topBar.addView(speedButton);
         root.addView(topBar, new FrameLayout.LayoutParams(-1, -2, Gravity.TOP));
+        addPlaybackControls();
         setContentView(root);
-
-        controller = new MediaController(this);
-        controller.setAnchorView(video);
-        video.setMediaController(controller);
         hideSystemBars();
         showBar();
     }
@@ -360,6 +367,7 @@ public class PlayerActivity extends Activity {
             }
             prepared = false;
             player = null;
+            hidePlaybackControls();
             releaseStream();
             showStreamError(playbackError(what, extra));
             return true;
@@ -451,6 +459,7 @@ public class PlayerActivity extends Activity {
         boolean firstAttempt = streamRequest == 0;
         final int request = ++streamRequest;
         prepared = false; player = null; buffering = false; completed = false;
+        hidePlaybackControls();
         restoringPosition = false;
         buffered = 0;
         App.cancelUi(slowStart);
@@ -599,6 +608,9 @@ public class PlayerActivity extends Activity {
         subView.setBackgroundColor(subBg == 1 ? 0x99000000 : Color.TRANSPARENT);
         FrameLayout.LayoutParams p = (FrameLayout.LayoutParams) subView.getLayoutParams();
         int bottom = root.getHeight() * subBottom / 100;
+        if (controls.getVisibility() == View.VISIBLE && controls.getHeight() > 0) {
+            bottom = Math.max(bottom, root.getHeight() - controls.getTop());
+        }
         int maxW = (int) (root.getWidth() * 0.92f);
         if (p.bottomMargin != bottom || subView.getMaxWidth() != maxW) {
             p.bottomMargin = bottom;
@@ -763,6 +775,117 @@ public class PlayerActivity extends Activity {
 
     // ------------------------------------------------------------ chrome
 
+    private void addPlaybackControls() {
+        controls = new LinearLayout(this);
+        controls.setOrientation(LinearLayout.VERTICAL);
+        controls.setBackgroundColor(0xCC000000);
+        controls.setPadding(Ui.dp(8), Ui.dp(4), Ui.dp(8), Ui.dp(4));
+        LinearLayout transport = new LinearLayout(this);
+        transport.setGravity(Gravity.CENTER);
+        transport.addView(Ui.barButton(this, "−5초", "5초 뒤로", v -> seekBy(-5000)));
+        playPause = Ui.iconButton(this, R.drawable.ic_play, Color.WHITE, "재생", v -> {
+            if (!prepared) return;
+            if (video.isPlaying()) video.pause();
+            else video.start();
+            updatePip();
+            showPlaybackControls();
+        });
+        transport.addView(playPause);
+        transport.addView(Ui.barButton(this, "+15초", "15초 앞으로", v -> seekBy(15000)));
+        controls.addView(transport, Ui.lp(-1, -2));
+
+        LinearLayout times = new LinearLayout(this);
+        times.setGravity(Gravity.CENTER_VERTICAL);
+        elapsed = Ui.text(this, "0:00", 14, Color.WHITE, false);
+        durationLabel = Ui.text(this, "0:00", 14, Color.WHITE, false);
+        timeline = new SeekBar(this);
+        timeline.setContentDescription("재생 위치");
+        timeline.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onStartTrackingTouch(SeekBar bar) { scrubbing = true; }
+            @Override public void onStopTrackingTouch(SeekBar bar) {
+                scrubbing = false;
+                if (prepared) video.seekTo(bar.getProgress());
+                showPlaybackControls();
+            }
+            @Override public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) {
+                if (!fromUser || !prepared) return;
+                showElapsed(progress);
+                if (!scrubbing) {
+                    video.seekTo(progress);
+                    showPlaybackControls();
+                }
+            }
+        });
+        times.addView(elapsed, Ui.lp(-2, -2));
+        times.addView(timeline, new LinearLayout.LayoutParams(0, Ui.dp(40), 1f));
+        times.addView(durationLabel, Ui.lp(-2, -2));
+        controls.addView(times, Ui.lp(-1, -2));
+        controls.setVisibility(View.GONE);
+        root.addView(controls, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
+        controls.addOnLayoutChangeListener((v, l, t, r, b, oldL, oldT, oldR, oldB) -> applySubStyle());
+        root.setOnApplyWindowInsetsListener((view, insets) -> {
+            Insets safe = Build.VERSION.SDK_INT >= 30
+                    ? insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout())
+                    : Insets.max(insets.getSystemWindowInsets(), insets.getDisplayCutout() == null ? Insets.NONE
+                            : Insets.of(insets.getDisplayCutout().getSafeInsetLeft(), 0,
+                                    insets.getDisplayCutout().getSafeInsetRight(),
+                                    insets.getDisplayCutout().getSafeInsetBottom()));
+            FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) controls.getLayoutParams();
+            if (lp.leftMargin != safe.left || lp.rightMargin != safe.right || lp.bottomMargin != safe.bottom) {
+                lp.setMargins(safe.left, 0, safe.right, safe.bottom);
+                controls.setLayoutParams(lp);
+            }
+            return insets;
+        });
+    }
+
+    private void seekBy(int delta) {
+        if (!prepared || video.getDuration() <= 0) return;
+        video.seekTo((int) Math.max(0, Math.min(video.getDuration(), (long) video.getCurrentPosition() + delta)));
+        showPlaybackControls();
+    }
+
+    private void updateControls() {
+        int size = Math.max(0, video.getDuration());
+        int position = Math.max(0, video.getCurrentPosition());
+        timeline.setEnabled(size > 0);
+        if (timeline.getMax() != size) {
+            timeline.setMax(size);
+            durationLabel.setText(PlaybackHistory.time(size));
+        }
+        timeline.setProgress(position);
+        timeline.setSecondaryProgress((int) (size * (long) buffered / 100));
+        showElapsed(position);
+        boolean playing = video.isPlaying();
+        String label = playing ? "일시정지" : "재생";
+        if (!label.contentEquals(playPause.getContentDescription())) {
+            playPause.setContentDescription(label);
+            Ui.setIcon(playPause, playing ? R.drawable.ic_pause : R.drawable.ic_play, Color.WHITE);
+        }
+    }
+
+    private void showElapsed(int position) {
+        if (displayedSecond == position / 1000) return;
+        displayedSecond = position / 1000;
+        elapsed.setText(PlaybackHistory.time(position));
+    }
+
+    private void showPlaybackControls() {
+        if (!prepared || isPip()) return;
+        controls.setVisibility(View.VISIBLE);
+        updateControls();
+        scheduleBarHide(hideControls);
+    }
+
+    private void hidePlaybackControls() {
+        App.cancelUi(hideControls);
+        scrubbing = false;
+        if (controls.getVisibility() == View.VISIBLE) {
+            controls.setVisibility(View.GONE);
+            applySubStyle();
+        }
+    }
+
     private void updateViewButton() {
         viewButton.setText("View\n" + viewMode.label);
         if (Build.VERSION.SDK_INT >= 30) {
@@ -775,10 +898,14 @@ public class PlayerActivity extends Activity {
 
     private void showBar() {
         topBar.setVisibility(View.VISIBLE);
-        App.cancelUi(hideBar);
+        scheduleBarHide(hideBar);
+    }
+
+    private void scheduleBarHide(Runnable hide) {
+        App.cancelUi(hide);
         android.view.accessibility.AccessibilityManager am = getSystemService(android.view.accessibility.AccessibilityManager.class);
         if (am == null || !am.isTouchExplorationEnabled()) {
-            App.uiDelayed(hideBar, am == null ? 3500 : am.getRecommendedTimeoutMillis(3500,
+            App.uiDelayed(hide, am == null ? 3500 : am.getRecommendedTimeoutMillis(3500,
                     android.view.accessibility.AccessibilityManager.FLAG_CONTENT_CONTROLS));
         }
     }
@@ -789,8 +916,13 @@ public class PlayerActivity extends Activity {
 
     @Override
     public boolean dispatchTouchEvent(MotionEvent ev) {
-        if (ev.getAction() == MotionEvent.ACTION_DOWN && !isPip()) showBar();
+        if (ev.getAction() == MotionEvent.ACTION_DOWN && topBar != null && !isPip()) showBar();
         return super.dispatchTouchEvent(ev);
+    }
+
+    @Override public void onBackPressed() {
+        if (controls != null && controls.getVisibility() == View.VISIBLE) hidePlaybackControls();
+        else super.onBackPressed();
     }
 
     // ------------------------------------------------------------ picture in picture
@@ -850,7 +982,7 @@ public class PlayerActivity extends Activity {
         super.onPictureInPictureModeChanged(inPip, cfg);
         if (inPip) {
             gestures.reset();
-            controller.hide();
+            hidePlaybackControls();
             topBar.setVisibility(View.GONE);
             App.cancelUi(hideBar);
         } else {
@@ -895,6 +1027,7 @@ public class PlayerActivity extends Activity {
     @Override
     protected void onStop() {
         savePlaybackPosition();
+        if (controls != null) hidePlaybackControls();
         App.cancelUi(playbackTick);
         App.cancelUi(subTick);
         try {

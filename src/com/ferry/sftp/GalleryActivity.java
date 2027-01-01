@@ -51,7 +51,7 @@ public class GalleryActivity extends Activity {
     private String titleBase = "";
     private FrameLayout previous, next, page, play;
     private MediaGestures gestures;
-    private boolean sliding, manga, rtl, fullscreen;
+    private boolean sliding, manga, rtl, fullscreen, videoPage;
     private int split, half;
     private int enhancement;
     private volatile int enhancementRequest;
@@ -207,6 +207,7 @@ public class GalleryActivity extends Activity {
         int savedSplit = state == null ? getIntent().getIntExtra("split", -1) : state.getInt("split", -1);
         split = savedSplit >= 0 && savedSplit <= 2 ? savedSplit
                 : getSharedPreferences("ferry_reader", MODE_PRIVATE).getInt("gallery_split", 0);
+        videoPage = Paths.mime(Paths.name(path)).startsWith("video/");
         build();
         if (archiveRoot != null) {
             if (snapshotId != null && snapshotId.equals(getIntent().getStringExtra("snapshot"))
@@ -395,18 +396,24 @@ public class GalleryActivity extends Activity {
     }
 
     private void updateModeButtons() {
-        updateNavLabels();
+        boolean imageMode = manga && !videoPage;
+        mangaButton.setVisibility(videoPage ? GONE : VISIBLE);
         mangaButton.setText(manga ? "만화 ON" : "만화");
         mangaButton.setTextColor(manga ? 0xFFFFB066 : Color.WHITE);
         directionButton.setText(rtl ? "탭 좌=다음" : "탭 우=다음");
-        directionButton.setVisibility(manga ? VISIBLE : GONE);
+        directionButton.setVisibility(imageMode ? VISIBLE : GONE);
         splitButton.setText(split == 0 ? "분할 끔" : split == 1 ? "분할 좌→우" : "분할 우→좌");
-        splitButton.setVisibility(manga ? VISIBLE : GONE);
+        splitButton.setVisibility(imageMode ? VISIBLE : GONE);
         String label = "화질 보정: " + ENHANCEMENT_LABELS[enhancement];
         enhancementButton.setText(label);
         enhancementButton.setContentDescription(label);
-        enhancementButton.setVisibility(manga ? VISIBLE : GONE);
-        if (comparisonButton != null) comparisonButton.setVisibility(manga ? VISIBLE : GONE);
+        enhancementButton.setVisibility(imageMode ? VISIBLE : GONE);
+        if (comparisonButton != null) comparisonButton.setVisibility(imageMode ? VISIBLE : GONE);
+        previous.setContentDescription(imageMode ? "이전 페이지" : "이전 파일");
+        next.setContentDescription(imageMode ? "다음 페이지" : "다음 파일");
+        previous.setVisibility(imageMode ? GONE : VISIBLE);
+        next.setVisibility(imageMode ? GONE : VISIBLE);
+        fullscreenButton.setVisibility(imageMode ? GONE : VISIBLE);
     }
 
     private void cycleEnhancement() {
@@ -456,14 +463,6 @@ public class GalleryActivity extends Activity {
         });
     }
 
-    private void updateNavLabels() {
-        previous.setContentDescription(manga ? "이전 페이지" : "이전 파일");
-        next.setContentDescription(manga ? "다음 페이지" : "다음 파일");
-        previous.setVisibility(manga ? GONE : VISIBLE);
-        next.setVisibility(manga ? GONE : VISIBLE);
-        fullscreenButton.setVisibility(manga ? GONE : VISIBLE);
-    }
-
     // Right-to-left manga puts the next page on the left of the current one.
     private int sign() {
         return manga && rtl ? -1 : 1;
@@ -502,7 +501,7 @@ public class GalleryActivity extends Activity {
         float x = gestures.tapX(), width = page.getWidth();
         if (width <= 0) return;
         float ratio = x / width;
-        if (manga && !sliding) {
+        if (manga && !videoPage && !sliding) {
             if (ratio < .4f) {
                 step(-sign());
                 return;
@@ -585,12 +584,14 @@ public class GalleryActivity extends Activity {
         detail.setText("");
         detail.setVisibility(GONE);
         RemoteEntry entry = files.get(index);
+        videoPage = MediaPreview.video(entry);
         titleBase = baseTitle();
         title.setText(titleBase);
+        updateModeButtons();
         updateNav();
-        play.setVisibility(MediaPreview.video(entry) ? VISIBLE : GONE);
+        play.setVisibility(videoPage ? VISIBLE : GONE);
         FrameLayout.LayoutParams statusParams = (FrameLayout.LayoutParams) status.getLayoutParams();
-        statusParams.gravity = (MediaPreview.video(entry) ? Gravity.BOTTOM : Gravity.CENTER_VERTICAL)
+        statusParams.gravity = (videoPage ? Gravity.BOTTOM : Gravity.CENTER_VERTICAL)
                 | Gravity.CENTER_HORIZONTAL;
         status.setLayoutParams(statusParams);
         gestures.reset();

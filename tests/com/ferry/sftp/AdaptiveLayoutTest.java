@@ -4,13 +4,16 @@ import static org.junit.Assert.*;
 
 import android.content.ClipboardManager;
 import android.content.Intent;
+import android.graphics.Insets;
 import android.os.SystemClock;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.WindowInsets;
 import android.widget.AbsListView;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import android.widget.VideoView;
 
 import com.ferry.sftp.net.RemoteEntry;
 import com.ferry.sftp.net.Server;
@@ -169,11 +172,85 @@ public class AdaptiveLayoutTest {
         }
     }
 
+    @Test @Config(qualifiers = "land")
+    public void landscapePlaybackControlsKeepDurationInsideViewport() throws Exception {
+        Intent intent = new Intent().putExtra(InAppStream.SERVER, Server.LOCAL_ID)
+                .putExtra(InAppStream.PATH, "/movie.mp4");
+        try (var controller = Robolectric.buildActivity(PlayerActivity.class, intent).create()) {
+            PlayerActivity activity = controller.get();
+            View root = (View) value(activity, "root");
+            VideoView video = (VideoView) value(activity, "video");
+            field(activity, "prepared").setBoolean(activity, true);
+            field(activity, "videoW").setInt(activity, 640);
+            field(activity, "videoH").setInt(activity, 480);
+            org.robolectric.Shadows.shadowOf(video).setDuration(3723000);
+            WindowInsets insets = new WindowInsets.Builder()
+                    .setInsets(WindowInsets.Type.displayCutout(), Insets.of(100, 0, 0, 0))
+                    .setInsets(WindowInsets.Type.navigationBars(), Insets.of(0, 0, 24, 16))
+                    .setVisible(WindowInsets.Type.displayCutout(), true)
+                    .setVisible(WindowInsets.Type.navigationBars(), true)
+                    .build();
+            root.dispatchApplyWindowInsets(insets);
+            layout(root, 1000, 400);
+            touch(root, MotionEvent.ACTION_DOWN, .5f);
+            touch(root, MotionEvent.ACTION_UP, .5f);
+            layout(root, 1000, 400);
+
+            View controls = (View) value(activity, "controls");
+            TextView duration = (TextView) value(activity, "durationLabel");
+            assertEquals(View.VISIBLE, controls.getVisibility());
+            assertEquals("1:02:03", duration.getText().toString());
+            assertEquals(100, controls.getLeft());
+            assertEquals(976, controls.getRight());
+            assertEquals(384, controls.getBottom());
+            assertTrue(controls.getLeft() + duration.getRight() <= 976);
+            assertTrue(duration.getWidth() >= duration.getPaint().measureText("1:02:03"));
+            int videoWidth = video.getWidth();
+            assertTrue(videoWidth < controls.getWidth());
+
+            root.dispatchApplyWindowInsets(new WindowInsets.Builder()
+                    .setInsets(WindowInsets.Type.displayCutout(), Insets.of(0, 0, 100, 0))
+                    .setVisible(WindowInsets.Type.displayCutout(), true).build());
+            layout(root, 1000, 400);
+            assertEquals(0, controls.getLeft());
+            assertEquals(900, controls.getRight());
+            assertEquals(videoWidth, video.getWidth());
+        }
+    }
+
+    @Test @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    public void videoPageHidesMangaControlsWithoutResettingImageMode() throws Exception {
+        try (var controller = gallery("clip.mp4")) {
+            GalleryActivity activity = controller.get();
+            View bar = (View) value(activity, "bar");
+            resize((View) bar.getParent(), 432);
+            View manga = (View) value(activity, "mangaButton");
+            View page = (View) value(activity, "page");
+            touch(page, MotionEvent.ACTION_DOWN, .8f);
+            touch(page, MotionEvent.ACTION_MOVE, .2f);
+            touch(page, MotionEvent.ACTION_UP, .2f);
+            assertEquals(1, value(activity, "index"));
+            assertEquals(View.GONE, manga.getVisibility());
+            assertEquals(View.GONE, ((View) value(activity, "splitButton")).getVisibility());
+            View previous = (View) value(activity, "previous");
+            assertEquals(View.VISIBLE, previous.getVisibility());
+            assertTrue(previous.performClick());
+            assertEquals(0, value(activity, "index"));
+            assertEquals(View.VISIBLE, manga.getVisibility());
+            assertEquals("만화 ON", ((TextView) manga).getText().toString());
+            assertEquals(View.GONE, previous.getVisibility());
+        }
+    }
+
     private static ActivityController<GalleryActivity> gallery() {
+        return gallery("page-02.png");
+    }
+
+    private static ActivityController<GalleryActivity> gallery(String secondName) {
         Server local = Store.get(RuntimeEnvironment.getApplication()).server(Server.LOCAL_ID);
         String root = local.startPath + "/missing-comic-toolbar-fixture/";
         RemoteEntry first = new RemoteEntry("long-comic-filename-page-01.png", root + "page-01.png", false);
-        RemoteEntry second = new RemoteEntry("page-02.png", root + "page-02.png", false);
+        RemoteEntry second = new RemoteEntry(secondName, root + secondName, false);
         try (var source = Robolectric.buildActivity(android.app.Activity.class).create()) {
             GalleryActivity.open(source.get(), local, first, null, Arrays.asList(first, second));
             Intent intent = org.robolectric.Shadows.shadowOf(source.get()).getNextStartedActivity()
@@ -193,14 +270,22 @@ public class AdaptiveLayoutTest {
     }
 
     private static Object value(android.app.Activity activity, String name) throws Exception {
+        return field(activity, name).get(activity);
+    }
+
+    private static Field field(android.app.Activity activity, String name) throws Exception {
         Field field = activity.getClass().getDeclaredField(name);
         field.setAccessible(true);
-        return field.get(activity);
+        return field;
     }
 
     private static void resize(View view, int dp) {
         int width = AdaptiveLayout.pixels(view.getContext(), dp);
         int height = AdaptiveLayout.pixels(view.getContext(), 900);
+        layout(view, width, height);
+    }
+
+    private static void layout(View view, int width, int height) {
         view.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
                 View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY));
         view.layout(0, 0, width, height);
