@@ -44,6 +44,10 @@ final class MediaGestures implements View.OnTouchListener {
         return upX;
     }
 
+    static int swipeThreshold() {
+        return Ui.dp(56);
+    }
+
     void reset() {
         zoom = 1f;
         x = y = 0;
@@ -98,7 +102,7 @@ final class MediaGestures implements View.OnTouchListener {
                 float distance = px - downX;
                 int direction = distance < 0 ? 1 : -1;
                 boolean swipe = !multi && !pan && paging != null && (horizontal || !moved)
-                        && Math.abs(distance) >= Ui.dp(56) && Math.abs(distance) > Math.abs(py - downY) * 1.25f;
+                        && Math.abs(distance) >= swipeThreshold() && Math.abs(distance) > Math.abs(py - downY) * 1.25f;
                 if (swipe && paging.hasPage(direction)) paging.release(direction);
                 else if (horizontal && paging != null) paging.release(0);
                 else if (!multi && !moved && !swipe && tap != null) tap.run();

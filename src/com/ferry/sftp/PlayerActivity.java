@@ -67,6 +67,8 @@ public class PlayerActivity extends Activity {
     private FrameLayout playPause;
     private SeekBar timeline;
     private TextView elapsed, durationLabel;
+    private TextView swipePreview;
+    private int swipeStart = -1, swipeTarget = -1;
     private boolean scrubbing;
     private int displayedSecond = -1;
     private ProgressBar spin;
@@ -200,13 +202,38 @@ public class PlayerActivity extends Activity {
         gestureArea.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         MediaGestures.Paging paging = new MediaGestures.Paging() {
             @Override public boolean hasPage(int direction) {
-                return prepared && !isPip();
+                return prepared && !isPip() && video.getDuration() > 0;
             }
 
-            @Override public void drag(float offset) {}
+            @Override public void drag(float offset) {
+                int duration = prepared && !isPip() ? video.getDuration() : 0;
+                if (offset == 0 || duration <= 0) {
+                    clearSwipePreview();
+                    return;
+                }
+                if (swipeStart < 0) swipeStart = video.getCurrentPosition();
+                if (Math.abs(offset) < MediaGestures.swipeThreshold()) {
+                    swipeTarget = -1;
+                    swipePreview.setVisibility(View.GONE);
+                    return;
+                }
+                int target = seekTarget(swipeStart, offset > 0 ? SEEK_FORWARD_MS : SEEK_BACK_MS, duration);
+                if (target == swipeTarget) return;
+                swipeTarget = target;
+                swipePreview.setText(PlaybackHistory.time(target));
+                swipePreview.setVisibility(View.VISIBLE);
+            }
 
             @Override public void release(int direction) {
-                if (direction != 0) seekBy(direction < 0 ? SEEK_FORWARD_MS : SEEK_BACK_MS);
+                int target = swipeTarget;
+                clearSwipePreview();
+                if (direction == 0) return;
+                if (target < 0) {
+                    seekBy(direction < 0 ? SEEK_FORWARD_MS : SEEK_BACK_MS);
+                } else {
+                    video.seekTo(target);
+                    showPlaybackControls();
+                }
             }
         };
         gestures = new MediaGestures(gestureArea, video, paging, () -> {
@@ -216,6 +243,12 @@ public class PlayerActivity extends Activity {
         });
         gestureArea.setOnTouchListener(gestures);
         root.addView(gestureArea, new FrameLayout.LayoutParams(-1, -1));
+
+        swipePreview = Ui.text(this, "", 24, Color.WHITE, true);
+        swipePreview.setPadding(Ui.dp(20), Ui.dp(10), Ui.dp(20), Ui.dp(10));
+        swipePreview.setBackground(Ui.rect(0xDD000000, 12, 0));
+        swipePreview.setVisibility(View.GONE);
+        root.addView(swipePreview, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
 
         subView = new TextView(this);
         subView.setGravity(Gravity.CENTER);
@@ -365,6 +398,7 @@ public class PlayerActivity extends Activity {
             }
             prepared = false;
             player = null;
+            clearSwipePreview();
             hidePlaybackControls();
             releaseStream();
             showStreamError(playbackError(what, extra));
@@ -457,6 +491,7 @@ public class PlayerActivity extends Activity {
         boolean firstAttempt = streamRequest == 0;
         final int request = ++streamRequest;
         prepared = false; player = null; buffering = false; completed = false;
+        clearSwipePreview();
         hidePlaybackControls();
         restoringPosition = false;
         buffered = 0;
@@ -852,8 +887,17 @@ public class PlayerActivity extends Activity {
         if (!prepared) return;
         int duration = video.getDuration();
         if (duration <= 0) return;
-        video.seekTo((int) Math.max(0, Math.min(duration, (long) video.getCurrentPosition() + delta)));
+        video.seekTo(seekTarget(video.getCurrentPosition(), delta, duration));
         showPlaybackControls();
+    }
+
+    private static int seekTarget(int position, int delta, int duration) {
+        return (int) Math.max(0, Math.min(duration, (long) position + delta));
+    }
+
+    private void clearSwipePreview() {
+        swipeStart = swipeTarget = -1;
+        swipePreview.setVisibility(View.GONE);
     }
 
     private void updateControls() {
@@ -993,6 +1037,7 @@ public class PlayerActivity extends Activity {
         super.onPictureInPictureModeChanged(inPip, cfg);
         if (inPip) {
             gestures.reset();
+            clearSwipePreview();
             hidePlaybackControls();
             topBar.setVisibility(View.GONE);
             App.cancelUi(hideBar);
@@ -1024,6 +1069,7 @@ public class PlayerActivity extends Activity {
     }
 
     @Override protected void onPause() {
+        if (swipePreview != null) clearSwipePreview();
         savePlaybackPosition();
         super.onPause();
     }

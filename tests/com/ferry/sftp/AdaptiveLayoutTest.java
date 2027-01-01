@@ -186,9 +186,22 @@ public class AdaptiveLayoutTest {
             assertEquals(5000, video.getCurrentPosition());
 
             field(activity, "prepared").setBoolean(activity, true);
-            swipe(root, .2f, .8f);
+            TextView preview = (TextView) value(activity, "swipePreview");
+            touch(root, MotionEvent.ACTION_DOWN, .2f);
+            touch(root, MotionEvent.ACTION_MOVE, .8f);
+            assertEquals(View.VISIBLE, preview.getVisibility());
+            assertEquals("0:20", preview.getText().toString());
+            assertEquals(5000, video.getCurrentPosition());
+            touch(root, MotionEvent.ACTION_UP, .8f);
             assertEquals(20000, video.getCurrentPosition());
+            assertEquals(View.GONE, preview.getVisibility());
             assertEquals(View.VISIBLE, ((View) value(activity, "controls")).getVisibility());
+            touch(root, MotionEvent.ACTION_DOWN, .8f);
+            touch(root, MotionEvent.ACTION_MOVE, .2f);
+            assertEquals("0:15", preview.getText().toString());
+            touch(root, MotionEvent.ACTION_CANCEL, .2f);
+            assertEquals(View.GONE, preview.getVisibility());
+            assertEquals(20000, video.getCurrentPosition());
             swipe(root, .8f, .2f);
             assertEquals(15000, video.getCurrentPosition());
             swipe(root, .48f, .52f);
