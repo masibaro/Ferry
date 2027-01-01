@@ -173,7 +173,7 @@ public class AdaptiveLayoutTest {
     }
 
     @Test @Config(qualifiers = "land")
-    public void landscapePlaybackControlsKeepDurationInsideViewport() throws Exception {
+    public void landscapePlaybackBackgroundSpansViewportWhileControlsAvoidInsets() throws Exception {
         Intent intent = new Intent().putExtra(InAppStream.SERVER, Server.LOCAL_ID)
                 .putExtra(InAppStream.PATH, "/movie.mp4");
         try (var controller = Robolectric.buildActivity(PlayerActivity.class, intent).create()) {
@@ -196,14 +196,16 @@ public class AdaptiveLayoutTest {
             touch(root, MotionEvent.ACTION_UP, .5f);
             layout(root, 1000, 400);
 
-            View controls = (View) value(activity, "controls");
+            LinearLayout controls = (LinearLayout) value(activity, "controls");
             TextView duration = (TextView) value(activity, "durationLabel");
+            View times = (View) duration.getParent();
             assertEquals(View.VISIBLE, controls.getVisibility());
             assertEquals("1:02:03", duration.getText().toString());
-            assertEquals(100, controls.getLeft());
-            assertEquals(976, controls.getRight());
+            assertEquals(0, controls.getLeft());
+            assertEquals(1000, controls.getRight());
             assertEquals(384, controls.getBottom());
-            assertTrue(controls.getLeft() + duration.getRight() <= 976);
+            assertTrue(times.getLeft() >= 100);
+            assertTrue(times.getLeft() + duration.getRight() <= 976);
             assertTrue(duration.getWidth() >= duration.getPaint().measureText("1:02:03"));
             int videoWidth = video.getWidth();
             assertTrue(videoWidth < controls.getWidth());
@@ -213,7 +215,9 @@ public class AdaptiveLayoutTest {
                     .setVisible(WindowInsets.Type.displayCutout(), true).build());
             layout(root, 1000, 400);
             assertEquals(0, controls.getLeft());
-            assertEquals(900, controls.getRight());
+            assertEquals(1000, controls.getRight());
+            assertTrue(times.getLeft() < 100);
+            assertTrue(times.getLeft() + duration.getRight() <= 900);
             assertEquals(videoWidth, video.getWidth());
         }
     }

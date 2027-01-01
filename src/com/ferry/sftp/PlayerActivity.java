@@ -779,7 +779,9 @@ public class PlayerActivity extends Activity {
         controls = new LinearLayout(this);
         controls.setOrientation(LinearLayout.VERTICAL);
         controls.setBackgroundColor(0xCC000000);
-        controls.setPadding(Ui.dp(8), Ui.dp(4), Ui.dp(8), Ui.dp(4));
+        int sidePadding = Ui.dp(8);
+        int verticalPadding = Ui.dp(4);
+        controls.setPadding(sidePadding, verticalPadding, sidePadding, verticalPadding);
         LinearLayout transport = new LinearLayout(this);
         transport.setGravity(Gravity.CENTER);
         transport.addView(Ui.barButton(this, "−5초", "5초 뒤로", v -> seekBy(-5000)));
@@ -830,9 +832,14 @@ public class PlayerActivity extends Activity {
                             : Insets.of(insets.getDisplayCutout().getSafeInsetLeft(), 0,
                                     insets.getDisplayCutout().getSafeInsetRight(),
                                     insets.getDisplayCutout().getSafeInsetBottom()));
+            int left = sidePadding + safe.left;
+            int right = sidePadding + safe.right;
+            if (controls.getPaddingLeft() != left || controls.getPaddingRight() != right) {
+                controls.setPadding(left, verticalPadding, right, verticalPadding);
+            }
             FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) controls.getLayoutParams();
-            if (lp.leftMargin != safe.left || lp.rightMargin != safe.right || lp.bottomMargin != safe.bottom) {
-                lp.setMargins(safe.left, 0, safe.right, safe.bottom);
+            if (lp.bottomMargin != safe.bottom) {
+                lp.bottomMargin = safe.bottom;
                 controls.setLayoutParams(lp);
             }
             return insets;
