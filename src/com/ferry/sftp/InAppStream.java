@@ -23,16 +23,9 @@ final class InAppStream {
     private InAppStream() {}
 
     static void open(Activity activity, Server server, String path) {
-        open(activity, server, path, -1, false, false);
-    }
-
-    static void open(Activity activity, Server server, String path, int request, boolean previous, boolean next) {
         if (activity.isFinishing() || activity.isDestroyed()) return;
-        Intent player = new Intent(activity, PlayerActivity.class)
-                .putExtra(SERVER, server.id).putExtra(PATH, path)
-                .putExtra("galleryPrevious", previous).putExtra("galleryNext", next);
-        if (request < 0) activity.startActivity(player);
-        else activity.startActivityForResult(player, request);
+        activity.startActivity(new Intent(activity, PlayerActivity.class)
+                .putExtra(SERVER, server.id).putExtra(PATH, path));
     }
 
     static final class Source implements AutoCloseable {

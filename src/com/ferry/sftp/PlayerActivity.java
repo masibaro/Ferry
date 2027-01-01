@@ -50,6 +50,7 @@ import java.util.Locale;
 /** In-app player: picture-in-picture, external subtitles with sync/style controls. */
 public class PlayerActivity extends Activity {
     private static final String ACTION_TOGGLE = "com.ferry.sftp.PIP_TOGGLE";
+    private static final int SEEK_BACK_MS = -5000, SEEK_FORWARD_MS = 15000;
     private static final int[] COLORS = {0xFFFFFFFF, 0xFFFFE066, 0xFF7DE3FF, 0xFF8CF59B, 0xFFFF9FD0};
     private static final String[] COLOR_NAMES = {"흰색", "노란색", "하늘색", "초록색", "분홍색"};
 
@@ -199,16 +200,13 @@ public class PlayerActivity extends Activity {
         gestureArea.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         MediaGestures.Paging paging = new MediaGestures.Paging() {
             @Override public boolean hasPage(int direction) {
-                return getIntent().getBooleanExtra(direction < 0 ? "galleryPrevious" : "galleryNext", false);
+                return prepared && !isPip();
             }
 
             @Override public void drag(float offset) {}
 
             @Override public void release(int direction) {
-                if (direction == 0) return;
-                savePlaybackPosition();
-                setResult(RESULT_OK, new Intent().putExtra("galleryDirection", direction));
-                finish();
+                if (direction != 0) seekBy(direction < 0 ? SEEK_FORWARD_MS : SEEK_BACK_MS);
             }
         };
         gestures = new MediaGestures(gestureArea, video, paging, () -> {
@@ -788,7 +786,7 @@ public class PlayerActivity extends Activity {
         controls.setPadding(sidePadding, verticalPadding, sidePadding, verticalPadding);
         LinearLayout transport = new LinearLayout(this);
         transport.setGravity(Gravity.CENTER);
-        transport.addView(Ui.barButton(this, "−5초", "5초 뒤로", v -> seekBy(-5000)));
+        transport.addView(Ui.barButton(this, "−5초", "5초 뒤로", v -> seekBy(SEEK_BACK_MS)));
         playPause = Ui.iconButton(this, R.drawable.ic_play, Color.WHITE, "재생", v -> {
             if (!prepared) return;
             if (video.isPlaying()) video.pause();
@@ -797,7 +795,7 @@ public class PlayerActivity extends Activity {
             showPlaybackControls();
         });
         transport.addView(playPause);
-        transport.addView(Ui.barButton(this, "+15초", "15초 앞으로", v -> seekBy(15000)));
+        transport.addView(Ui.barButton(this, "+15초", "15초 앞으로", v -> seekBy(SEEK_FORWARD_MS)));
         controls.addView(transport, Ui.lp(-1, -2));
 
         LinearLayout times = new LinearLayout(this);
@@ -851,8 +849,10 @@ public class PlayerActivity extends Activity {
     }
 
     private void seekBy(int delta) {
-        if (!prepared || video.getDuration() <= 0) return;
-        video.seekTo((int) Math.max(0, Math.min(video.getDuration(), (long) video.getCurrentPosition() + delta)));
+        if (!prepared) return;
+        int duration = video.getDuration();
+        if (duration <= 0) return;
+        video.seekTo((int) Math.max(0, Math.min(duration, (long) video.getCurrentPosition() + delta)));
         showPlaybackControls();
     }
 

@@ -37,7 +37,6 @@ import java.util.concurrent.Executors;
 import static android.view.View.*;
 
 public class GalleryActivity extends Activity {
-    private static final int PLAY_VIDEO = 20;
     private static String snapshotId;
     private static List<RemoteEntry> snapshot;
     private final ExecutorService previews = Executors.newFixedThreadPool(2);
@@ -332,7 +331,7 @@ public class GalleryActivity extends Activity {
         page.addView(detail, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
         play = Ui.iconButton(this, R.drawable.ic_play, Color.WHITE, "동영상 재생", v -> {
             if (!sliding && !files.isEmpty() && MediaPreview.video(files.get(index))) {
-                InAppStream.open(this, server, files.get(index).path, PLAY_VIDEO, index > 0, index + 1 < files.size());
+                InAppStream.open(this, server, files.get(index).path);
             }
         });
         Ui.press(play, 0xB3000000, 32, 0x99FFFFFF);
@@ -544,14 +543,6 @@ public class GalleryActivity extends Activity {
         neighbor.show(bitmap, target == null ? 0 : region(target[0], target[1]));
         neighbor.setTranslationX(offset + direction * page.getWidth());
         neighbor.setVisibility(bitmap == null ? INVISIBLE : VISIBLE);
-    }
-
-    @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
-        super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode == PLAY_VIDEO && resultCode == RESULT_OK && data != null) {
-            int direction = data.getIntExtra("galleryDirection", 0);
-            if (direction == -1 || direction == 1) step(direction);
-        }
     }
 
     private void step(int direction) {

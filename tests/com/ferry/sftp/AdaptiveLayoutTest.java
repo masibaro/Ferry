@@ -172,6 +172,37 @@ public class AdaptiveLayoutTest {
         }
     }
 
+    @Test public void videoSwipesSeekWithinTheCurrentFile() throws Exception {
+        Intent intent = new Intent().putExtra(InAppStream.SERVER, Server.LOCAL_ID)
+                .putExtra(InAppStream.PATH, "/movie.mp4");
+        try (var controller = Robolectric.buildActivity(PlayerActivity.class, intent).create()) {
+            PlayerActivity activity = controller.get();
+            View root = (View) value(activity, "root");
+            VideoView video = (VideoView) value(activity, "video");
+            org.robolectric.Shadows.shadowOf(video).setDuration(30000);
+            layout(root, 600, 800);
+            video.seekTo(5000);
+            swipe(root, .2f, .8f);
+            assertEquals(5000, video.getCurrentPosition());
+
+            field(activity, "prepared").setBoolean(activity, true);
+            swipe(root, .2f, .8f);
+            assertEquals(20000, video.getCurrentPosition());
+            assertEquals(View.VISIBLE, ((View) value(activity, "controls")).getVisibility());
+            swipe(root, .8f, .2f);
+            assertEquals(15000, video.getCurrentPosition());
+            swipe(root, .48f, .52f);
+            assertEquals(15000, video.getCurrentPosition());
+            video.seekTo(28000);
+            swipe(root, .2f, .8f);
+            assertEquals(30000, video.getCurrentPosition());
+            video.seekTo(1000);
+            swipe(root, .8f, .2f);
+            assertEquals(0, video.getCurrentPosition());
+            assertFalse(activity.isFinishing());
+        }
+    }
+
     @Test @Config(qualifiers = "land")
     public void landscapePlaybackBackgroundSpansViewportWhileControlsAvoidInsets() throws Exception {
         Intent intent = new Intent().putExtra(InAppStream.SERVER, Server.LOCAL_ID)
@@ -261,6 +292,12 @@ public class AdaptiveLayoutTest {
                     .putExtra("manga", true).putExtra("split", 0);
             return Robolectric.buildActivity(GalleryActivity.class, intent).create();
         }
+    }
+
+    private static void swipe(View view, float from, float to) {
+        touch(view, MotionEvent.ACTION_DOWN, from);
+        touch(view, MotionEvent.ACTION_MOVE, to);
+        touch(view, MotionEvent.ACTION_UP, to);
     }
 
     private static void touch(View view, int action, float x) {
