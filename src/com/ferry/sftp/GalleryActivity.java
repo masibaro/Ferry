@@ -59,7 +59,7 @@ public class GalleryActivity extends Activity {
     private LinearLayout bar, controls;
     private TextView mangaButton, directionButton, splitButton, enhancementButton;
     private TextView comparisonButton, detail, fullscreenButton;
-    private boolean comparison;
+    private boolean comparison, resumed;
     private ZoomImageTiles tiles;
     private File archiveRoot;
     private static final String[] ENHANCEMENT_LABELS = {"끔", "약하게", "강하게"};
@@ -93,10 +93,14 @@ public class GalleryActivity extends Activity {
             invalidate();
         }
 
-        void compare(Bitmap original, boolean on, int strength, ZoomImageTiles tiles) {
+        void compare(Bitmap original, boolean on, int strength) {
             this.original = original;
             comparison = on;
             this.strength = strength;
+            invalidate();
+        }
+
+        void setTiles(ZoomImageTiles tiles) {
             this.tiles = tiles;
             invalidate();
         }
@@ -356,9 +360,10 @@ public class GalleryActivity extends Activity {
             }
         }, this::onTap);
         page.setOnTouchListener((v, event) -> {
-            if (sliding) return true;
+            if (closed || isFinishing() || sliding) return true;
             if (event.getActionMasked() == android.view.MotionEvent.ACTION_DOWN) image.animate().cancel();
             boolean handled = gestures.onTouch(v, event);
+            if (image.getScaleX() > 1.05f) ensureTiles();
             image.invalidate();
             detail.setVisibility(image.getScaleX() > 1.05f && !detail.getText().toString().isEmpty() ? VISIBLE : GONE);
             return handled;
@@ -574,8 +579,9 @@ public class GalleryActivity extends Activity {
     }
 
     private void showPage() {
-        if (tiles != null) { tiles.close(); tiles = null; }
-        image.compare(null, false, 0, null);
+        if (closed || isFinishing()) return;
+        releaseTiles();
+        image.compare(null, false, 0);
         detail.setText("");
         detail.setVisibility(GONE);
         RemoteEntry entry = files.get(index);
@@ -635,20 +641,35 @@ public class GalleryActivity extends Activity {
     }
 
     private void showPreviewBitmap(Bitmap bitmap) {
+        if (closed || isFinishing()) return;
         Preview loadedPreview = loaded.get(index);
-        updateEnhancement(manga && enhancement != 0 && !MediaPreview.video(files.get(index))
+        boolean imageEntry = MediaPreview.image(files.get(index));
+        updateEnhancement(manga && enhancement != 0 && imageEntry
                 && loadedPreview != null ? loadedPreview.bitmap : null);
         image.show(enhanced == null ? bitmap : enhanced, region(index, half));
-        boolean imageEntry = !MediaPreview.video(files.get(index));
-        if (imageEntry && bitmap != null && tiles == null) {
-            tiles = new ZoomImageTiles(image, server, files.get(index), message -> {
-                if (closed) return;
-                detail.setText(message);
-                detail.setVisibility(image.getScaleX() > 1.05f ? VISIBLE : GONE);
-            });
-        }
         image.compare(bitmap, manga && comparison && enhancement != 0,
-                manga && imageEntry ? enhancement : 0, tiles);
+                manga && imageEntry ? enhancement : 0);
+        ensureTiles();
+    }
+
+    private void ensureTiles() {
+        if (!resumed || closed || isFinishing() || tiles != null || image == null
+                || image.bitmap == null || files.isEmpty()) return;
+        RemoteEntry entry = files.get(index);
+        if (!MediaPreview.image(entry)) return;
+        tiles = new ZoomImageTiles(image, server, entry, message -> {
+            if (closed || isFinishing()) return;
+            detail.setText(message);
+            detail.setVisibility(image.getScaleX() > 1.05f ? VISIBLE : GONE);
+        });
+        image.setTiles(tiles);
+    }
+
+    private void releaseTiles() {
+        if (tiles == null) return;
+        tiles.close();
+        tiles = null;
+        image.setTiles(null);
     }
 
     private void showPages() {
@@ -717,7 +738,7 @@ public class GalleryActivity extends Activity {
             Bitmap decoded = bitmap;
             String reason = error;
             App.ui(() -> {
-                if (closed || loaded.get(position) != result) return;
+                if (closed || isFinishing() || loaded.get(position) != result) return;
                 result.bitmap = decoded;
                 result.failed = decoded == null;
                 result.error = reason;
@@ -741,9 +762,20 @@ public class GalleryActivity extends Activity {
         if (archiveRoot != null) state.putString("archiveRoot", archiveRoot.getPath());
     }
 
+    @Override protected void onResume() {
+        super.onResume();
+        resumed = true;
+        ensureTiles();
+    }
+
+    @Override protected void onPause() {
+        resumed = false;
+        super.onPause();
+    }
+
     @Override protected void onDestroy() {
         closed = true;
-        if (tiles != null) tiles.close();
+        releaseTiles();
         if (isFinishing() && snapshotId != null && snapshotId.equals(getIntent().getStringExtra("snapshot"))) {
             snapshotId = null;
             snapshot = null;
@@ -759,14 +791,16 @@ public class GalleryActivity extends Activity {
 
     @Override public void onTrimMemory(int level) {
         super.onTrimMemory(level);
-        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+        if (!closed && !isFinishing() && level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
             MediaPreview.trim();
             loaded.keySet().removeIf(position -> position != index);
             clearEnhancement();
-            if (tiles != null) { tiles.close(); tiles = null; }
-            if (!files.isEmpty()) {
-                image.show(preview(index), region(index, half));
-                image.compare(null, false, 0, null);
+            releaseTiles();
+            if (image != null) {
+                // Keep the preview already on screen, even if it came from the evicted thumbnail cache.
+                image.show(image.original, image.region);
+                detail.setText("");
+                detail.setVisibility(GONE);
             }
         }
     }

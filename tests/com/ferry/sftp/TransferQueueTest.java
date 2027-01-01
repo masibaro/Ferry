@@ -7,6 +7,8 @@ import android.content.Intent;
 import android.os.Looper;
 
 import com.ferry.sftp.net.RemoteClient;
+import com.ferry.sftp.net.RemoteEntry;
+import com.ferry.sftp.net.Server;
 
 import org.junit.Before;
 import org.junit.Test;
@@ -19,7 +21,9 @@ import org.robolectric.annotation.Config;
 import org.robolectric.shadows.ShadowSystemClock;
 import org.robolectric.util.ReflectionHelpers;
 
+import java.io.File;
 import java.io.IOException;
+import java.nio.file.Files;
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
@@ -239,6 +243,35 @@ public class TransferQueueTest {
             assertFalse(Transfers.retry(context, result.id));
         } finally {
             service.destroy();
+        }
+    }
+
+    @Test
+    public void interruptedPartialStaysDiscoverableWithoutHistoryAndCannotBeQueuedTwice() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        Store store = Store.get(context);
+        store.setPref("privacy_history", 0);
+        RemoteEntry source = new RemoteEntry("file.bin", "/source/file.bin", false);
+        source.size = 3;
+        source.mtime = 1000;
+        File base = BrowserActivity.downloadBase(context);
+        DownloadPlan plan = DownloadPlan.create(base, Server.LOCAL_ID, source, "media:Download/Ferry/server");
+        try {
+            Files.write(plan.partial.toPath(), new byte[]{1});
+            Store.Rec running = downloadRecord("first", Store.Rec.RUNNING);
+            running.serverId = plan.serverId;
+            running.path = plan.path;
+            running.destination = plan.historyDestination();
+            assertTrue(store.saveTransfer(running));
+            assertTrue(reloadStore(context).history().isEmpty());
+            Transfers.clearHistory(context);
+            assertTrue(Transfers.resumableDownloads(context).stream().anyMatch(p -> p.id.equals(plan.id)));
+            assertTrue(Transfers.retryDownload(context, plan.id));
+            assertFalse(Transfers.retryDownload(context, plan.id));
+            assertTrue(Transfers.resumableDownloads(context).isEmpty());
+        } finally {
+            for (Transfers.Task waiting : Transfers.waiting()) Transfers.cancelPending(waiting);
+            plan.discard();
         }
     }
 

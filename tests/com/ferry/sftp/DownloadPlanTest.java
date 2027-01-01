@@ -103,4 +103,29 @@ public class DownloadPlanTest {
             assertFalse(plan.metadata.exists());
         } finally { FileOperationsTest.remove(root); }
     }
+
+    @Test public void independentlyDiscoversOnlyValidReadingPartials() throws Exception {
+        File root = FileOperationsTest.root();
+        try {
+            File source = new File(root, "source");
+            Files.write(source.toPath(), new byte[]{1, 2});
+            File base = new File(root, "private");
+            LocalClient client = new LocalClient(root.getPath());
+            RemoteEntry entry = client.stat(source.getPath());
+            DownloadPlan reading = DownloadPlan.create(base, "server", entry, "media:Download/Ferry/server");
+            DownloadPlan publishing = DownloadPlan.create(base, "server", entry, "media:Download/Ferry/server");
+            DownloadPlan expired = DownloadPlan.create(base, "server", entry, "media:Download/Ferry/server");
+            DownloadPlan.create(base, "server", entry, "media:Download/Ferry/server"); // no saved bytes
+            for (DownloadPlan plan : new DownloadPlan[]{reading, publishing, expired}) {
+                Files.write(plan.partial.toPath(), new byte[]{1});
+            }
+            publishing.publishing();
+            FileTime old = FileTime.fromMillis(System.currentTimeMillis() - 31L * 24 * 60 * 60 * 1000);
+            Files.setLastModifiedTime(expired.partial.toPath(), old);
+            Files.setLastModifiedTime(expired.metadata.toPath(), old);
+            Files.write(new File(base, java.util.UUID.randomUUID() + ".properties").toPath(), new byte[]{0});
+            assertEquals(java.util.Collections.singletonList(reading.id),
+                    DownloadPlan.resumable(base).stream().map(p -> p.id).collect(java.util.stream.Collectors.toList()));
+        } finally { FileOperationsTest.remove(root); }
+    }
 }

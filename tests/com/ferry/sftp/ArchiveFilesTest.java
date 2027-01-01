@@ -1,9 +1,15 @@
 package com.ferry.sftp;
 
+import com.ferry.sftp.net.LocalClient;
+
 import org.junit.Test;
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -12,6 +18,21 @@ import java.util.zip.ZipOutputStream;
 import static org.junit.Assert.*;
 
 public class ArchiveFilesTest {
+    @Test public void earlyEofDoesNotProduceAReportOfSuccessfulZipCreation() throws Exception {
+        File root = FileOperationsTest.root();
+        try {
+            File source = new File(root, "source.txt");
+            Files.write(source.toPath(), new byte[]{1, 2, 3});
+            LocalClient shortRead = new LocalClient(root.getPath()) {
+                @Override public InputStream open(String path, long offset) {
+                    return new ByteArrayInputStream(new byte[]{1});
+                }
+            };
+            assertThrows(IOException.class, () -> ArchiveFiles.writeZip(new File(root, "archive.zip"), shortRead,
+                    Arrays.asList(shortRead.stat(source.getPath())), bytes -> true, path -> {}));
+        } finally { FileOperationsTest.remove(root); }
+    }
+
     @Test public void cbzUsesValidatedZipExtractionAndConsumesImageContent() throws Exception {
         File root = FileOperationsTest.root();
         try {

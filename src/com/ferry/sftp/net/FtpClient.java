@@ -120,6 +120,18 @@ public class FtpClient extends RemoteClient {
         }
     }
 
+    @Override public String canonicalDirectory(String path) throws IOException {
+        FTPClient f = open();
+        try {
+            check(f, f.changeWorkingDirectory(path), "폴더 열기");
+            String directory = f.printWorkingDirectory();
+            if (directory == null) throw new IOException("현재 폴더를 확인할 수 없어요");
+            return directory;
+        } finally {
+            quiet(f);
+        }
+    }
+
     @Override
     public List<RemoteEntry> list(String dir) throws IOException {
         FTPClient f = open();

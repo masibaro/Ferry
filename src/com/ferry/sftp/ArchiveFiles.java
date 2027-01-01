@@ -71,7 +71,9 @@ final class ArchiveFiles {
             for (RemoteEntry selected : entries) {
                 if (!progress.update(0)) throw new RemoteClient.Cancelled();
                 RemoteEntry entry = client.stat(selected.path);
-                if (entry == null) throw new IOException("선택한 항목을 찾을 수 없어요: " + selected.name);
+                if (entry == null || !RemoteClient.sameEntry(entry, selected)) {
+                    throw new IOException("압축할 원본이 변경됐어요: " + selected.name);
+                }
                 writeZipEntry(zip, client, entry, entry.name, 1, names, budget, current, buffer);
             }
         }
@@ -94,14 +96,24 @@ final class ArchiveFiles {
                 writeZipEntry(zip, client, child, path + "/" + child.name, depth + 1, names, budget, current, buffer);
             }
         } else {
+            long received = 0;
             try (InputStream input = budget.wrap(client.open(entry.path, 0))) {
                 for (int n; (n = input.read(buffer)) != -1;) {
+                    received += n;
+                    if (entry.size >= 0 && received > entry.size) throw changed(path);
                     zip.write(buffer, 0, n);
                     if (!budget.check.update(n)) throw new RemoteClient.Cancelled();
                 }
             }
+            if ((entry.size >= 0 && received != entry.size) || !RemoteClient.sameEntry(client.stat(entry.path), entry)) {
+                throw changed(path);
+            }
             zip.closeEntry();
         }
+    }
+
+    private static IOException changed(String path) {
+        return new IOException("압축 중 원본 파일의 크기 또는 정보가 달라졌어요: " + path);
     }
 
     static void read(File file, String name, RemoteClient.Progress check, Sink sink) throws IOException {

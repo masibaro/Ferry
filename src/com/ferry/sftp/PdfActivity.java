@@ -147,28 +147,29 @@ public class PdfActivity extends Activity {
             ParcelFileDescriptor opened = null;
             android.os.HandlerThread thread = null;
             try {
+                if (closed) return;
                 RemoteClient client = App.connected(this, server);
+                if (closed) return;
                 temp = CacheFiles.temp(this, "pdf-", ".pdf");
                 source = new RangeFile(temp, size, offset -> client.open(path, offset));
                 thread = new android.os.HandlerThread("pdf-io");
                 thread.start();
                 opened = getSystemService(android.os.storage.StorageManager.class).openProxyFileDescriptor(
                         ParcelFileDescriptor.MODE_READ_ONLY, source, new android.os.Handler(thread.getLooper()));
-                final RangeFile pollRef = source;
-                App.ui(() -> loadBar.poll(pollRef::fetched));
                 final File fileRef = temp;
                 final RangeFile sourceRef = source;
                 final ParcelFileDescriptor descriptorRef = opened;
                 final android.os.HandlerThread threadRef = thread;
                 App.ui(() -> {
                     if (closed) {
-                        discard(fileRef, sourceRef, descriptorRef, threadRef);
+                        App.io(() -> discard(fileRef, sourceRef, descriptorRef, threadRef));
                         return;
                     }
                     file = fileRef;
                     range = sourceRef;
                     descriptor = descriptorRef;
                     ioThread = threadRef;
+                    loadBar.poll(sourceRef::fetched);
                     renderer.execute(this::openDocument);
                 });
             } catch (IOException | RuntimeException e) {
@@ -184,7 +185,7 @@ public class PdfActivity extends Activity {
             android.os.HandlerThread thread) {
         try {
             if (descriptor != null) descriptor.close();
-        } catch (IOException ignored) {
+        } catch (IOException | RuntimeException ignored) {
             // nothing to release
         }
         if (source != null) source.close();
@@ -196,7 +197,9 @@ public class PdfActivity extends Activity {
         loadBar.begin(pdfSize);
         App.io(() -> {
             try {
+                if (closed) return;
                 RemoteClient client = App.connected(this, server);
+                if (closed) return;
                 File temp = CacheFiles.temp(this, "pdf-", ".pdf");
                 try (InputStream in = client.open(path, 0); OutputStream out = new FileOutputStream(temp)) {
                     byte[] buffer = new byte[64 * 1024];
@@ -526,13 +529,15 @@ public class PdfActivity extends Activity {
     // Runs on the renderer thread, which also owns every PdfRenderer call.
     private void openDocument() {
         try {
+            if (closed) return;
             if (descriptor == null) descriptor = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY);
             pdf = new PdfRenderer(descriptor);
             final List<Float> ratios = new ArrayList<>();
             for (int i = 0; i < pdf.getPageCount(); i++) {
-                PdfRenderer.Page page = pdf.openPage(i);
-                ratios.add(page.getHeight() / (float) Math.max(1, page.getWidth()));
-                page.close();
+                if (closed) return;
+                try (PdfRenderer.Page page = pdf.openPage(i)) {
+                    ratios.add(page.getHeight() / (float) Math.max(1, page.getWidth()));
+                }
             }
             App.ui(() -> {
                 loadBar.end();
@@ -575,7 +580,7 @@ public class PdfActivity extends Activity {
         pdf = null;
         try {
             if (descriptor != null) descriptor.close();
-        } catch (IOException ignored) {
+        } catch (IOException | RuntimeException ignored) {
             // nothing to release
         }
         descriptor = null;
@@ -597,6 +602,7 @@ public class PdfActivity extends Activity {
     }
 
     private void layoutPages() {
+        if (closed) return;
         int viewport = scroll.getWidth();
         if (viewport <= 0) {
             scroll.post(this::layoutPages);
@@ -841,6 +847,7 @@ public class PdfActivity extends Activity {
 
     @Override protected void onDestroy() {
         closed = true;
+        if (loadBar != null) loadBar.end();
         searcher.execute(() -> {
             try {
                 if (text != null) text.close();
@@ -849,17 +856,7 @@ public class PdfActivity extends Activity {
             }
         });
         searcher.shutdown();
-        renderer.execute(() -> {
-            try {
-                if (pdf != null) pdf.close();
-                if (descriptor != null) descriptor.close();
-            } catch (IOException | RuntimeException e) {
-                android.util.Log.w("Ferry", "Unable to close PDF", e);
-            }
-            if (range != null) range.close();
-            if (ioThread != null) ioThread.quitSafely();
-            CacheFiles.remove(file);
-        });
+        renderer.execute(this::releaseSource);
         renderer.shutdown();
         super.onDestroy();
     }

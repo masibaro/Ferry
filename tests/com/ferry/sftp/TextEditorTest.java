@@ -3,6 +3,7 @@ package com.ferry.sftp;
 import static org.junit.Assert.*;
 
 import android.content.ClipboardManager;
+import android.content.Context;
 import android.content.Intent;
 import android.os.Bundle;
 import android.os.Parcel;
@@ -135,6 +136,57 @@ public class TextEditorTest {
         var member = TextActivity.class.getDeclaredField(name);
         member.setAccessible(true);
         return member.get(activity);
+    }
+
+    @Test public void backwardPageAtDistantAnchorUsesBoundedLayoutAndKeepsTheBoundary() throws Exception {
+        var controller = Robolectric.buildActivity(TextActivity.class, new Intent()
+                .putExtra("id", "local").putExtra("path", "/long-fixture.txt").putExtra("size", 31L << 20)).setup();
+        try {
+            TextActivity activity = controller.get();
+            TextView page = (TextView) field(activity, "pageView");
+            page.layout(0, 0, 320, 220);
+            String phrase = "abc\uD83D\uDE42";
+            String text = phrase.repeat(45_000);
+            var full = TextActivity.class.getDeclaredField("full");
+            full.setAccessible(true);
+            full.set(activity, text);
+            var paged = TextActivity.class.getDeclaredField("paged");
+            paged.setAccessible(true);
+            paged.setBoolean(activity, true);
+            var probe = TextActivity.class.getDeclaredField("probe");
+            probe.setAccessible(true);
+            MeasuringText measuring = new MeasuringText(activity);
+            probe.set(activity, measuring);
+
+            var showPage = TextActivity.class.getDeclaredMethod("showPage", int.class);
+            showPage.setAccessible(true);
+            var turn = TextActivity.class.getDeclaredMethod("turn", int.class);
+            turn.setAccessible(true);
+            int anchor = text.length() / 2 + 3;
+            showPage.invoke(activity, anchor);
+            turn.invoke(activity, -1);
+            int previous = (int) field(activity, "pageStart");
+            assertTrue(previous < anchor);
+            assertFalse(Character.isLowSurrogate(text.charAt(previous)));
+            assertEquals(anchor, field(activity, "pageEnd"));
+            assertTrue(measuring.longest < 20_000);
+
+            turn.invoke(activity, 1);
+            assertEquals(anchor, field(activity, "pageStart"));
+        } finally {
+            controller.pause().stop().destroy();
+        }
+    }
+
+    private static final class MeasuringText extends TextView {
+        int longest;
+
+        MeasuringText(Context context) { super(context); }
+
+        @Override public void setText(CharSequence text, BufferType type) {
+            if (text != null) longest = Math.max(longest, text.length());
+            super.setText(text, type);
+        }
     }
 
     @Test public void preservesUtf16BomAndRejectsAnExternallyChangedOriginal() throws Exception {

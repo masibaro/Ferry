@@ -243,22 +243,7 @@ public class SftpClient extends RemoteClient {
                 ChannelSftp.LsEntry e = (ChannelSftp.LsEntry) o;
                 String n = e.getFilename();
                 if (!Paths.isFileName(n)) continue;
-                SftpATTRS a = e.getAttrs();
-                RemoteEntry r = new RemoteEntry(n, Paths.join(dir, n), a.isDir());
-                r.link = a.isLink();
-                r.size = a.getSize();
-                r.mtime = a.getMTime() * 1000L;
-                r.perms = a.getPermissionsString();
-                if (r.link) {
-                    try {
-                        SftpATTRS t = c.stat(literal(r.path));
-                        r.dir = t.isDir();
-                        r.size = t.getSize();
-                    } catch (SftpException ignored) {
-                        // dangling link stays a file
-                    }
-                }
-                out.add(r);
+                out.add(entry(c, Paths.join(dir, n), e.getAttrs()));
             }
             return out;
         } catch (SftpException e) {
@@ -272,19 +257,31 @@ public class SftpClient extends RemoteClient {
     public RemoteEntry stat(String path) throws IOException {
         ChannelSftp c = channel();
         try {
-            SftpATTRS a = c.lstat(literal(path));
-            RemoteEntry r = new RemoteEntry(Paths.name(path), path, a.isDir());
-            r.link = a.isLink();
-            r.size = a.getSize();
-            r.mtime = a.getMTime() * 1000L;
-            r.perms = a.getPermissionsString();
-            return r;
+            return entry(c, path, c.lstat(literal(path)));
         } catch (SftpException e) {
             if (e.id == ChannelSftp.SSH_FX_NO_SUCH_FILE) return null;
             throw wrap(e);
         } finally {
             done(c);
         }
+    }
+
+    private static RemoteEntry entry(ChannelSftp channel, String path, SftpATTRS attrs) {
+        RemoteEntry result = new RemoteEntry(Paths.name(path), path, attrs.isDir());
+        result.link = attrs.isLink();
+        result.size = attrs.getSize();
+        result.mtime = attrs.getMTime() * 1000L;
+        result.perms = attrs.getPermissionsString();
+        if (result.link) {
+            try {
+                SftpATTRS target = channel.stat(literal(path));
+                result.dir = target.isDir();
+                result.size = target.getSize();
+            } catch (SftpException ignored) {
+                // Dangling links remain file entries and are never treated as directories for removal.
+            }
+        }
+        return result;
     }
 
     @Override

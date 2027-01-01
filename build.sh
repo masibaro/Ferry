@@ -1,7 +1,13 @@
 #!/bin/bash
-# Manual Android build (no Gradle): aapt2 -> javac -> d8 -> zipalign -> apksigner
+# Manual Android build (no Gradle): aapt2 -> javac -> d8 -> zipalign; sign by default.
 set -euo pipefail
 cd "$(dirname "$0")"
+unsigned=false
+case "$#:$*" in
+  0:) ;;
+  1:--unsigned) unsigned=true ;;
+  *) echo "Usage: bash build.sh [--unsigned]" >&2; exit 1 ;;
+esac
 JAVA17="${JAVA17:-${JAVA_HOME:+$JAVA_HOME/bin}}"
 JAVA17="${JAVA17:-$(dirname "$(command -v javac)")}"
 ANDROID_D8="${ANDROID_D8:-d8}"
@@ -14,7 +20,17 @@ TARGET_SDK="${TARGET_SDK:-34}"
 [ "$TARGET_SDK" = 34 ] || {
   echo "Only target SDK 34 is validated. Android 15/16 migration requires service and edge-to-edge changes." >&2; exit 1;
 }
-for tool in aapt aapt2 unzip zipalign apksigner sha256sum "$ANDROID_D8" "$JAVA17/javac" "$JAVA17/jar"; do
+tools=(aapt aapt2 unzip zipalign sha256sum "$ANDROID_D8" "$JAVA17/javac" "$JAVA17/jar")
+if [ "$unsigned" = false ]; then
+  : "${FERRY_KEYSTORE:?Set FERRY_KEYSTORE to the release keystore path}"
+  : "${FERRY_KS_PASS:?Set FERRY_KS_PASS to the release keystore password}"
+  FERRY_KEY_ALIAS="${FERRY_KEY_ALIAS:-ferry}"
+  export FERRY_KS_PASS
+  export FERRY_KEY_PASS="${FERRY_KEY_PASS:-$FERRY_KS_PASS}"
+  [ -f "$FERRY_KEYSTORE" ] || { echo "Release keystore not found" >&2; exit 1; }
+  tools+=(apksigner)
+fi
+for tool in "${tools[@]}"; do
   command -v "$tool" >/dev/null || { echo "Required build tool not found: $tool" >&2; exit 1; }
 done
 [[ "$("$JAVA17/javac" -version 2>&1)" = "javac 17"* ]] || {
@@ -26,12 +42,6 @@ DEPS=$L/jsch-0.2.20.jar:$L/commons-net-3.11.1.jar:$L/bcprov-jdk18on-1.87.jar:$L/
 ARCHIVE_DEPS=$L/commons-compress-1.28.0.jar:$L/commons-io-2.20.0.jar:$L/commons-lang3-3.18.0.jar:$L/commons-codec-1.19.0.jar:$L/xz-1.10.jar
 DEPS=$DEPS:$ARCHIVE_DEPS
 B=build
-: "${FERRY_KEYSTORE:?Set FERRY_KEYSTORE to the release keystore path}"
-: "${FERRY_KS_PASS:?Set FERRY_KS_PASS to the release keystore password}"
-FERRY_KEY_ALIAS="${FERRY_KEY_ALIAS:-ferry}"
-export FERRY_KS_PASS
-export FERRY_KEY_PASS="${FERRY_KEY_PASS:-$FERRY_KS_PASS}"
-[ -f "$FERRY_KEYSTORE" ] || { echo "Release keystore not found" >&2; exit 1; }
 for j in "$AJAR" ${DEPS//:/ }; do
   [ -f "$j" ] || { echo "Missing $j; run bash setup-build.sh first" >&2; exit 1; }
 done
@@ -85,10 +95,6 @@ cp $B/app-unsigned.apk $B/app-with-dex.apk
 (cd $B/dexout && for d in classes*.dex; do aapt add ../app-with-dex.apk $d >/dev/null; done)
 zipalign -f -p 4 $B/app-with-dex.apk $B/app-aligned.apk
 
-apksigner sign --ks "$FERRY_KEYSTORE" --ks-key-alias "$FERRY_KEY_ALIAS" --ks-pass env:FERRY_KS_PASS --key-pass env:FERRY_KEY_PASS \
-  --out $B/Ferry.apk $B/app-aligned.apk
-apksigner verify --verbose --print-certs "$B/Ferry.apk" > "$B/signing-certificate.txt"
-(cd "$B" && sha256sum Ferry.apk > Ferry.apk.sha256)
 sha256sum "$AJAR" ${DEPS//:/ } > "$B/dependencies.sha256"
 source_commit=$(git rev-parse HEAD 2>/dev/null || printf 'unknown')
 source_state=clean
@@ -101,6 +107,14 @@ fi
   printf 'compile_sdk=android-all-14-robolectric-10818077\nsource_commit=%s\nsource_state=%s\n' "$source_commit" "$source_state"
   printf 'java=%s\n' "$("$JAVA17/javac" -version 2>&1)"
   printf 'aapt2=%s\n' "$(aapt2 version)"
-  printf 'apksigner=%s\n' "$(apksigner version)"
 } > "$B/provenance.txt"
-ls -lh "$B/Ferry.apk"
+if [ "$unsigned" = true ]; then
+  ls -lh "$B/app-aligned.apk"
+else
+  apksigner sign --ks "$FERRY_KEYSTORE" --ks-key-alias "$FERRY_KEY_ALIAS" --ks-pass env:FERRY_KS_PASS --key-pass env:FERRY_KEY_PASS \
+    --out "$B/Ferry.apk" "$B/app-aligned.apk"
+  apksigner verify --verbose --print-certs "$B/Ferry.apk" > "$B/signing-certificate.txt"
+  printf 'apksigner=%s\n' "$(apksigner version)" >> "$B/provenance.txt"
+  (cd "$B" && sha256sum Ferry.apk > Ferry.apk.sha256)
+  ls -lh "$B/Ferry.apk"
+fi

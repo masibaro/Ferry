@@ -798,8 +798,8 @@ public class EpubActivity extends Activity {
         if (book == null) return;
         Ui.Sheet s = new Ui.Sheet(this, "목차", book.title);
         for (Epub.Toc t : book.toc) {
-            final int target = t.chapter;
-            s.item(R.drawable.ic_file, t.title, false, () -> show(target, 0));
+            s.item(R.drawable.ic_file, t.title, false,
+                    () -> show(new Location(t.chapter, 0, null), null, t.fragment, true));
         }
         s.show();
     }

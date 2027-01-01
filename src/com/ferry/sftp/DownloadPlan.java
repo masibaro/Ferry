@@ -8,12 +8,15 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Properties;
 import java.util.UUID;
 import java.util.function.LongConsumer;
 
 /** A private partial and its immutable source identity survive process death, not just a retry lambda. */
 final class DownloadPlan {
+    private static final long RETAIN_MILLIS = 30L * 24 * 60 * 60 * 1000;
     final String id, serverId, path, name, destination;
     final long size, mtime;
     final File partial, metadata;
@@ -179,7 +182,7 @@ final class DownloadPlan {
     static void sweep(File base) throws IOException {
         File[] files = base.listFiles();
         if (files == null) throw new IOException("부분 다운로드 목록을 읽을 수 없어요");
-        long oldest = System.currentTimeMillis() - 30L * 24 * 60 * 60 * 1000;
+        long oldest = System.currentTimeMillis() - RETAIN_MILLIS;
         for (File file : files) {
             if (!file.isFile() || file.lastModified() >= oldest) continue;
             String name = file.getName();
@@ -191,6 +194,29 @@ final class DownloadPlan {
             }
             java.nio.file.Files.deleteIfExists(file.toPath());
         }
+    }
+
+    static List<DownloadPlan> resumable(File base) {
+        List<DownloadPlan> plans = new ArrayList<>();
+        File[] records = base.listFiles((dir, name) -> name.endsWith(".properties"));
+        if (records == null) return plans;
+        for (File record : records) {
+            String name = record.getName();
+            try {
+                DownloadPlan plan = load(base, name.substring(0, name.length() - ".properties".length()));
+                if (plan.hasResumableBytes()) plans.add(plan);
+            } catch (IOException | IllegalArgumentException invalid) {
+                // A stale or damaged manifest must not hide other recoverable downloads.
+            }
+        }
+        plans.sort((a, b) -> Long.compare(b.partial.lastModified(), a.partial.lastModified()));
+        return plans;
+    }
+
+    boolean hasResumableBytes() {
+        long bytes = partial.length();
+        return "reading".equals(state) && mtime > 0 && size >= 0 && partial.isFile() && bytes > 0 && bytes <= size
+                && Math.max(partial.lastModified(), metadata.lastModified()) >= System.currentTimeMillis() - RETAIN_MILLIS;
     }
 
     static void clear(File base) throws IOException {

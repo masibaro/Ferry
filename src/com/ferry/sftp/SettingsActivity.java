@@ -110,7 +110,7 @@ public class SettingsActivity extends Activity {
                 });
         boolean history = Privacy.recordHistory(this);
         row("완료·열람 기록 저장", "새로운 완료 전송·열람 기록에 적용해요. 기존 기록은 아래에서 지울 수 있어요. "
-                        + "중단된 전송의 복구 정보는 남아요.",
+                        + "전송 관리에서 이어받을 수 있는 다운로드는 기록 설정과 별도로 표시돼요.",
                 history ? "켜짐" : "꺼짐", () -> {
                     store.setPref("privacy_history", history ? 0 : 1);
                     render();
@@ -151,7 +151,7 @@ public class SettingsActivity extends Activity {
 
         section("기록");
         row("전송 기록", "파일 전송 내역", "지우기", () ->
-                Ui.confirm(this, "전송 기록 삭제", "전송 기록을 모두 지울까요?", "삭제", true, () -> {
+                Ui.confirm(this, "전송 기록 삭제", "전송 기록을 지워요. 이어받을 부분 파일은 유지돼요.", "삭제", true, () -> {
                     Transfers.clearHistory(this);
                     Ui.toast(this, "지웠어요");
                 }));

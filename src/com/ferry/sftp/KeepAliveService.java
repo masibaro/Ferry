@@ -10,7 +10,7 @@ import android.content.pm.ServiceInfo;
 import android.os.IBinder;
 import android.util.Log;
 
-/** Keeps the process alive while an external player is pulling a stream. */
+/** Keeps the process alive while a player is pulling a stream. */
 public class KeepAliveService extends Service {
     private static final String CHANNEL = "stream";
     private static final long IDLE_STOP_MS = 5 * 60 * 1000;
@@ -18,10 +18,7 @@ public class KeepAliveService extends Service {
     private final Runnable check = new Runnable() {
         @Override
         public void run() {
-            boolean idle = App.STREAMS.activeConnections() == 0
-                    && System.currentTimeMillis() - App.STREAMS.lastActivity() > IDLE_STOP_MS;
-            if (idle) {
-                App.STREAMS.stop();
+            if (App.STREAMS.stopIfIdle(IDLE_STOP_MS)) {
                 stopForeground(STOP_FOREGROUND_REMOVE);
                 stopSelf();
             } else {

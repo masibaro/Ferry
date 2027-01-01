@@ -25,10 +25,12 @@ final class Epub {
     static final class Toc {
         final String title;
         final int chapter;
+        final String fragment;
 
-        Toc(String title, int chapter) {
+        Toc(String title, int chapter, String fragment) {
             this.title = title;
             this.chapter = chapter;
+            this.fragment = fragment;
         }
     }
 
@@ -186,13 +188,17 @@ final class Epub {
         } catch (XmlPullParserException | IOException ignored) {
             toc.clear();
         }
-        if (toc.isEmpty()) for (int i = 0; i < spine.size(); i++) toc.add(new Toc((i + 1) + "장", i));
+        if (toc.isEmpty()) for (int i = 0; i < spine.size(); i++) toc.add(new Toc((i + 1) + "장", i, null));
     }
 
     private void addToc(File base, String label, String href) throws IOException {
-        File f = resolve(base.getParentFile(), href);
+        int hash = href.indexOf('#');
+        File f = hash == 0 ? base : resolve(base.getParentFile(), href);
         int chapter = f == null ? -1 : chapterOf(f);
-        if (chapter >= 0 && !label.trim().isEmpty()) toc.add(new Toc(label.trim().replaceAll("\\s+", " "), chapter));
+        if (chapter >= 0 && !label.trim().isEmpty()) {
+            String fragment = hash < 0 || hash == href.length() - 1 ? null : Uri.decode(href.substring(hash + 1));
+            toc.add(new Toc(label.trim().replaceAll("\\s+", " "), chapter, fragment));
+        }
     }
 
     private void parseNav(File nav) throws IOException, XmlPullParserException {

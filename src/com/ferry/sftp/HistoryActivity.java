@@ -28,12 +28,13 @@ import java.io.OutputStream;
 /** Active and pending transfers, and results from previous attempts. */
 public class HistoryActivity extends Activity {
     private static final int REQ_EXPORT = 81;
-    private LinearLayout activeList, pendingList, historyList;
+    private LinearLayout activeList, pendingList, recoveryList, historyList;
     private ActiveCard activeCard;
     private List<Transfers.Task> pending = Collections.emptyList();
     private long historyRevision = -1;
     private String query = "", statusFilter = "", kindFilter = "";
     private byte[] pendingExport;
+    private int recoveryGeneration;
     private final Runnable refresh = new Runnable() {
         @Override
         public void run() {
@@ -57,6 +58,7 @@ public class HistoryActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        historyRevision = -1;
         refresh.run();
     }
 
@@ -96,7 +98,7 @@ public class HistoryActivity extends Activity {
         bar.addView(Ui.iconButton(this, R.drawable.ic_sort, Ui.TEXT, "전송 기록 필터", v -> filters()));
         bar.addView(Ui.iconButton(this, R.drawable.ic_download, Ui.TEXT, "표시한 전송 기록 내보내기", v -> export()));
         bar.addView(Ui.iconButton(this, R.drawable.ic_delete, Ui.SUB, "전송 기록 지우기", v ->
-                Ui.confirm(this, "기록 삭제", "전송 기록을 모두 지울까요?", "삭제", true, () -> {
+                Ui.confirm(this, "기록 삭제", "전송 기록을 지워요. 이어받을 부분 파일은 유지돼요.", "삭제", true, () -> {
                     Transfers.clearHistory(this);
                     render();
                 })));
@@ -123,6 +125,7 @@ public class HistoryActivity extends Activity {
         list.setPadding(Ui.dp(16), Ui.dp(4), Ui.dp(16), Ui.dp(32));
         list.addView(activeList = column());
         list.addView(pendingList = column());
+        list.addView(recoveryList = column());
         list.addView(historyList = column());
         activeCard = null;
         pending = Collections.emptyList();
@@ -157,6 +160,7 @@ public class HistoryActivity extends Activity {
         long revision = store.historyRevision();
         if (revision != historyRevision) {
             historyRevision = revision;
+            renderRecovery(revision);
             historyList.removeAllViews();
             List<Store.Rec> recs = filteredHistory();
             historyList.addView(section("전송 기록 · " + recs.size() + "개"
@@ -170,6 +174,35 @@ public class HistoryActivity extends Activity {
                 for (Store.Rec r : recs) historyList.addView(row(r), card());
             }
         }
+    }
+
+    private void renderRecovery(long revision) {
+        LinearLayout target = recoveryList;
+        int request = ++recoveryGeneration;
+        android.content.Context app = getApplicationContext();
+        App.io(() -> {
+            List<DownloadPlan> plans = Transfers.resumableDownloads(app);
+            App.ui(() -> {
+                if (isFinishing() || isDestroyed() || request != recoveryGeneration
+                        || target != recoveryList || historyRevision != revision) return;
+                target.removeAllViews();
+                if (plans.isEmpty()) return;
+                target.addView(section("이어받을 다운로드 · " + plans.size() + "개"));
+                for (DownloadPlan plan : plans) {
+                    LinearLayout box = Ui.card(this);
+                    box.setPadding(Ui.dp(14), Ui.dp(12), Ui.dp(14), Ui.dp(12));
+                    box.addView(Ui.text(this, plan.name, 15, Ui.TEXT, true));
+                    box.addView(Ui.text(this, plan.path + " → " + LocalDestination.label(plan.destination), 12, Ui.SUB, false));
+                    box.addView(Ui.text(this, Ui.size(plan.partial.length()) + " / " + Ui.size(plan.size), 12, Ui.SUB, false));
+                    box.addView(Ui.button(this, "이어받기", true, v -> {
+                        if (!Transfers.retryDownload(this, plan.id)) Ui.toast(this, "이어받을 수 있는 부분 파일이 없어요.");
+                        historyRevision = -1;
+                        render();
+                    }));
+                    target.addView(box, card());
+                }
+            });
+        });
     }
 
     private List<Store.Rec> filteredHistory() {

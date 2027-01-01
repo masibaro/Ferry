@@ -8,6 +8,7 @@ public class RemoteEntry {
     public long size;
     public long mtime;
     public String perms = "";
+    public String identity = "", revision = "";
 
     public RemoteEntry() {}
 

@@ -11,6 +11,9 @@ import java.net.Socket;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -25,6 +28,21 @@ public class StreamServer {
         RemoteClient client;
         String path, mime;
         long size;
+        final Set<Socket> readers = new HashSet<>();
+    }
+
+    public final class Registration implements AutoCloseable {
+        private final List<String> urls;
+
+        private Registration(List<String> urls) { this.urls = urls; }
+
+        public String url(int index) { return urls.get(index); }
+
+        @Override public void close() {
+            synchronized (StreamServer.this) {
+                for (String url : urls) unregister(url);
+            }
+        }
     }
 
     private final Map<String, Item> items = new ConcurrentHashMap<>();
@@ -42,14 +60,8 @@ public class StreamServer {
             while (!ss.isClosed()) {
                 try {
                     final Socket c = ss.accept();
-                    if (ss.isClosed()) { c.close(); break; }
-                    if (!slots.tryAcquire()) {
-                        c.close();
-                        continue;
-                    }
                     synchronized (StreamServer.this) {
-                        if (ss.isClosed()) {
-                            slots.release();
+                        if (ss.isClosed() || !slots.tryAcquire()) {
                             c.close();
                             continue;
                         }
@@ -88,6 +100,13 @@ public class StreamServer {
         return lastActivity;
     }
 
+    public synchronized boolean stopIfIdle(long idleMs) {
+        if (activeConnections() != 0
+                || (hasItems() && System.currentTimeMillis() - lastActivity() <= idleMs)) return false;
+        stop();
+        return true;
+    }
+
     public boolean hasItems() {
         return !items.isEmpty();
     }
@@ -109,14 +128,37 @@ public class StreamServer {
                 + URLEncoder.encode(e.name, "UTF-8").replace("+", "%20");
     }
 
-    public void unregister(String url) {
+    public synchronized Registration registerGroup(RemoteClient client, List<RemoteEntry> entries) throws IOException {
+        List<String> urls = new ArrayList<>(entries.size());
+        Registration registration = new Registration(urls);
+        try {
+            for (RemoteEntry entry : entries) urls.add(register(client, entry));
+            return registration;
+        } catch (IOException | RuntimeException e) {
+            registration.close();
+            throw e;
+        }
+    }
+
+    public synchronized void unregister(String url) {
         int start = url.indexOf("/s/");
         int end = start < 0 ? -1 : url.indexOf('/', start + 3);
-        if (end > 0) items.remove(url.substring(start + 3, end));
+        Item item = end > 0 ? items.remove(url.substring(start + 3, end)) : null;
+        if (item == null) return;
+        for (Socket connection : item.readers) {
+            try { connection.close(); } catch (IOException ignored) { /* Already closed. */ }
+        }
+    }
+
+    private synchronized Item attach(String token, Socket connection) {
+        Item item = items.get(token);
+        if (item != null) item.readers.add(connection);
+        return item;
     }
 
     private void handle(Socket c) {
         InputStream remote = null;
+        Item it = null;
         boolean replied = false;
         try {
             c.setSoTimeout(10000);
@@ -152,7 +194,7 @@ public class StreamServer {
             }
             OutputStream out = c.getOutputStream();
             String[] parts = p.length > 1 ? p[1].split("/") : new String[0];
-            Item it = parts.length >= 3 && parts[1].equals("s") ? items.get(parts[2]) : null;
+            it = parts.length >= 3 && parts[1].equals("s") ? attach(parts[2], c) : null;
             if (it == null) {
                 out.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".getBytes());
                 return;
@@ -207,9 +249,12 @@ public class StreamServer {
                 try { remote.close(); } catch (IOException ignored) { /* nothing */ }
             }
             try { c.close(); } catch (IOException ignored) { /* nothing */ }
-            connections.remove(c);
-            lastActivity = System.currentTimeMillis();
-            slots.release();
+            synchronized (this) {
+                if (it != null) it.readers.remove(c);
+                connections.remove(c);
+                lastActivity = System.currentTimeMillis();
+                slots.release();
+            }
         }
     }
 

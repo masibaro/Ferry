@@ -2,6 +2,8 @@ package com.ferry.sftp;
 
 import static org.junit.Assert.*;
 
+import android.content.Intent;
+import android.os.Looper;
 import android.os.SystemClock;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
@@ -12,12 +14,15 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.Robolectric;
 import org.robolectric.RobolectricTestRunner;
+import org.robolectric.Shadows;
 import org.robolectric.annotation.Config;
 
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk=34, manifest="AndroidManifest.xml", resourceDir="res")
@@ -65,6 +70,25 @@ public class PdfPagerTest {
         assertEquals(1, get(a, "page"));
         Store.get(a).setPref("reader_volume_keys", 0);
         assertEquals(2.5f, zf.getFloat(a), 0f);
+    }
+
+    @Test public void destroyingThePdfStopsPollingAndRejectsLatePolls() throws Exception {
+        var controller = Robolectric.buildActivity(PdfActivity.class, new Intent()
+                .putExtra("id", "local").putExtra("path", "/fixture.pdf").putExtra("size", 301L << 20)).setup();
+        LoadBar loadBar = (LoadBar) get(controller.get(), "loadBar");
+        AtomicInteger samples = new AtomicInteger();
+        var main = Shadows.shadowOf(Looper.getMainLooper());
+        loadBar.begin(1024);
+        loadBar.poll(samples::incrementAndGet);
+        main.idleFor(500, TimeUnit.MILLISECONDS);
+        assertTrue(samples.get() > 0);
+        controller.pause().stop().destroy();
+
+        int before = samples.get();
+        loadBar.poll(samples::incrementAndGet);
+        main.idleFor(2500, TimeUnit.MILLISECONDS);
+        assertEquals(before, samples.get());
+        assertEquals(View.GONE, loadBar.getVisibility());
     }
 
     private static void tap(PdfActivity a, float x, float y) {

@@ -16,8 +16,10 @@ final class LoadBar extends LinearLayout {
     private final ProgressBar bar;
     private final TextView label;
     private boolean active;
-    private long total, lastPost;
-    private int generation;
+    private long total;
+    private volatile long lastPost;
+    private volatile int generation;
+    private Runnable pollTick;
     private final Runnable reveal = () -> {
         if (active) setVisibility(VISIBLE);
     };
@@ -44,6 +46,7 @@ final class LoadBar extends LinearLayout {
 
     /** Starts timing; total may be 0 when unknown. Call on the UI thread. */
     void begin(long totalBytes) {
+        stopPolling();
         active = true;
         total = totalBytes;
         generation++;
@@ -60,27 +63,43 @@ final class LoadBar extends LinearLayout {
         active = false;
         generation++;
         App.cancelUi(reveal);
+        stopPolling();
         setVisibility(GONE);
+    }
+
+    @Override protected void onDetachedFromWindow() {
+        end();
+        super.onDetachedFromWindow();
     }
 
     /** Any thread. */
     void update(long done) {
         long now = System.currentTimeMillis();
         if (now - lastPost < 100) return;
+        int g = generation;
         lastPost = now;
-        App.ui(() -> show(done));
+        App.ui(() -> {
+            if (g == generation) show(done);
+        });
     }
 
-    // Polls a counter that another thread advances, until end() is called.
     void poll(LongSupplier done) {
-        final int g = generation;
-        Runnable[] tick = new Runnable[1];
-        tick[0] = () -> {
-            if (!active || g != generation) return;
-            show(done.getAsLong());
-            App.uiDelayed(tick[0], POLL);
+        stopPolling();
+        if (!active) return;
+        pollTick = new Runnable() {
+            @Override public void run() {
+                if (pollTick != this) return;
+                show(done.getAsLong());
+                if (pollTick == this) App.uiDelayed(this, POLL);
+            }
         };
-        App.uiDelayed(tick[0], POLL);
+        App.uiDelayed(pollTick, POLL);
+    }
+
+    private void stopPolling() {
+        if (pollTick == null) return;
+        App.cancelUi(pollTick);
+        pollTick = null;
     }
 
     private void show(long done) {

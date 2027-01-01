@@ -23,10 +23,6 @@ final class FileOperations {
     private FileOperations() {}
 
     interface Check { void run() throws IOException; }
-    interface Move {
-        void finish(RemoteClient source, RemoteEntry entry, RemoteClient destination, String target, Check check) throws IOException;
-    }
-    interface Remove { void verify(RemoteEntry entry) throws IOException; }
     enum Conflict { KEEP_BOTH, SKIP, REPLACE, MERGE_KEEP_BOTH, MERGE_SKIP }
 
     static int naturalCompare(String a, String b) {
@@ -190,8 +186,7 @@ final class FileOperations {
     }
 
     static boolean same(RemoteEntry a, RemoteEntry b) {
-        return a != null && b != null && a.dir == b.dir && a.link == b.link
-                && a.size == b.size && a.mtime == b.mtime;
+        return a != null && b != null && RemoteClient.sameEntry(a, b);
     }
 
     static void validateRenames(RemoteClient client, List<Rename> plan, Check check) throws IOException {
@@ -223,27 +218,28 @@ final class FileOperations {
     }
 
     static void delete(RemoteClient client, RemoteEntry entry, Check check, Consumer<String> deleted) throws IOException {
-        delete(client, entry, check, deleted, e -> {});
-    }
-
-    static void delete(RemoteClient client, RemoteEntry entry, Check check, Consumer<String> deleted, Remove verify) throws IOException {
-        delete(client, entry, check, deleted, new HashSet<>(), 0, verify);
+        check.run();
+        if (entry.dir && !entry.link && !client.supportsEmptyDirectoryDelete()) {
+            // Only the explicitly requested permanent delete may use a provider's recursive operation.
+            client.delete(entry);
+            deleted.accept(entry.path);
+        } else {
+            delete(client, entry, check, deleted, new HashSet<>(), 0);
+        }
     }
 
     private static void delete(RemoteClient client, RemoteEntry e, Check check, Consumer<String> deleted,
-                               Set<String> seen, int depth, Remove verify) throws IOException {
+                               Set<String> seen, int depth) throws IOException {
         check.run();
-        verify.verify(e);
         if (e.dir && !e.link) {
             if (depth > 64 || !seen.add(e.path) || seen.size() > 100_000) throw new IOException("폴더가 너무 깊거나 반복돼요");
-            for (RemoteEntry child : client.list(e.path)) delete(client, child, check, deleted, seen, depth + 1, verify);
+            for (RemoteEntry child : client.list(e.path)) delete(client, child, check, deleted, seen, depth + 1);
             check.run();
             RemoteEntry current = client.stat(e.path);
             if (current == null || !current.dir || current.link) throw new IOException("삭제할 폴더가 변경됐어요: " + e.path);
             client.deleteEmptyDir(e.path);
         } else {
-            verify.verify(e);
-            client.deleteFile(e.path);
+            client.deleteFile(e);
             deleted.accept(e.path);
         }
     }
@@ -261,6 +257,35 @@ final class FileOperations {
         throw new IOException("사용 가능한 이름을 찾을 수 없어요");
     }
 
+    static final class UploadTarget {
+        final String requested, directory, identity;
+        private final RemoteClient reviewedClient;
+
+        private UploadTarget(String requested, String directory, String identity, RemoteClient reviewedClient) {
+            this.requested = requested;
+            this.directory = directory;
+            this.identity = identity;
+            this.reviewedClient = reviewedClient;
+        }
+
+        static UploadTarget inspect(RemoteClient client, String requested) throws IOException {
+            String directory = client.canonicalDirectory(requested);
+            RemoteEntry entry = client.stat(directory);
+            if (entry == null || !entry.dir || entry.link) throw changed();
+            return new UploadTarget(requested, directory, entry.identity, client);
+        }
+
+        void check(RemoteClient client) throws IOException {
+            if (client != reviewedClient) throw changed();
+            UploadTarget now = inspect(client, requested);
+            if (!directory.equals(now.directory) || !identity.equals(now.identity)) throw changed();
+        }
+
+        private static IOException changed() {
+            return new IOException("업로드 대상 폴더가 변경됐어요. 다시 선택해 주세요");
+        }
+    }
+
     /** A merge keeps existing directories and never replaces a conflicting leaf. */
     static void merge(RemoteClient src, RemoteEntry entry, RemoteClient dst, String target, boolean cut,
                       boolean sameServer, Conflict policy, Check check, RemoteClient.Progress progress,
@@ -271,20 +296,20 @@ final class FileOperations {
     static void merge(RemoteClient src, RemoteEntry entry, RemoteClient dst, String target, boolean cut,
                       boolean sameServer, Conflict policy, Check check, RemoteClient.Progress progress,
                       Consumer<String> published, boolean verifyContent) throws IOException {
-        merge(src, entry, dst, target, cut, sameServer, policy, check, progress, published, verifyContent, null);
+        merge(src, entry, dst, target, cut, sameServer, policy, check, progress, published, verifyContent, (original, temporary) -> {});
     }
 
     static void merge(RemoteClient src, RemoteEntry entry, RemoteClient dst, String target, boolean cut,
                       boolean sameServer, Conflict policy, Check check, RemoteClient.Progress progress,
-                      Consumer<String> published, boolean verifyContent, Move finishMove) throws IOException {
+                      Consumer<String> published, boolean verifyContent, VerifiedMove.Journal journal) throws IOException {
         merge(src, entry, dst, target, cut, sameServer, policy, check, progress, published, new HashSet<>(), 0,
-                verifyContent, finishMove);
+                verifyContent, journal);
     }
 
     private static void merge(RemoteClient src, RemoteEntry entry, RemoteClient dst, String target, boolean cut,
                               boolean sameServer, Conflict policy, Check check, RemoteClient.Progress progress,
                               Consumer<String> published, Set<String> seen, int depth, boolean verifyContent,
-                              Move finishMove) throws IOException {
+                              VerifiedMove.Journal journal) throws IOException {
         check.run();
         if (depth > 64 || !seen.add(entry.path) || seen.size() > 100_000) throw new IOException("폴더가 너무 깊거나 반복돼요");
         RemoteEntry current = src.stat(entry.path);
@@ -293,34 +318,22 @@ final class FileOperations {
         if (entry.dir && !entry.link && existing != null && existing.dir && !existing.link) {
             for (RemoteEntry child : src.list(entry.path)) {
                 merge(src, child, dst, Paths.child(target, child.name), cut, sameServer, policy,
-                        check, progress, published, seen, depth + 1, verifyContent, finishMove);
+                        check, progress, published, seen, depth + 1, verifyContent, journal);
             }
-            if (cut && src.list(entry.path).isEmpty()) {
-                check.run();
-                src.deleteEmptyDir(entry.path);
-            }
+            if (cut) VerifiedMove.removeMergedDirectory(src, entry, dst, target, sameServer, check, journal);
             return;
         }
         if (existing != null && policy == Conflict.MERGE_SKIP) return;
         String resolved = existing == null ? target : unique(dst, Paths.parent(target), Paths.name(target));
         List<String> files = new ArrayList<>();
         if (cut && sameServer) collect(src, entry, resolved, check, files, depth);
-        RemoteClient reader = cut && sameServer ? src : checkedSource(src, entry, check);
-        RemoteClient.pasteEntry(reader, entry, dst, resolved, cut && sameServer, null, progress,
-                path -> files.add(path.startsWith("/") ? path : Paths.join(Paths.parent(resolved), path)), () -> {
-                    for (String file : files) published.accept(file);
-                }, verifyContent);
+        Consumer<String> writing = path -> files.add(path.startsWith("/") ? path : Paths.join(Paths.parent(resolved), path));
+        Runnable committed = () -> files.forEach(published);
         if (cut && !sameServer) {
-            if (finishMove != null) {
-                finishMove.finish(src, entry, dst, resolved, check);
-                return;
-            }
-            check.run();
-            if (!RemoteClient.sameEntry(src.stat(entry.path), entry)) {
-                throw new IOException("복사본은 저장됐지만 원본이 변경되어 지우지 않았어요: " + entry.path);
-            }
-            check.run();
-            delete(src, entry, check, path -> {});
+            VerifiedMove.copyAndRemove(src, entry, dst, resolved, target, null, check, progress, writing, committed, journal);
+        } else {
+            RemoteClient reader = cut ? src : checkedSource(src, entry, check);
+            RemoteClient.pasteEntry(reader, entry, dst, resolved, cut, null, progress, writing, committed, verifyContent);
         }
     }
 
@@ -331,6 +344,10 @@ final class FileOperations {
     }
 
     static RemoteClient checkedSource(RemoteClient client, RemoteEntry entry, Check check) {
+        return checkedSource(client, entry, check, false);
+    }
+
+    static RemoteClient checkedSource(RemoteClient client, RemoteEntry entry, Check check, boolean rejectLinks) {
         if (!entry.dir || entry.link) return client;
         return new RemoteClient() {
             private final Set<String> seen = new HashSet<>();
@@ -356,7 +373,7 @@ final class FileOperations {
                 List<RemoteEntry> listed = client.list(path);
                 for (RemoteEntry child : listed) {
                     check.run();
-                    if (++children > 100_000 || !Paths.isFileName(child.name)
+                    if (++children > 100_000 || rejectLinks && child.link || !Paths.isFileName(child.name)
                             || !child.path.equals(Paths.child(path, child.name))) {
                         throw new IOException("원본에 안전하지 않은 경로 또는 너무 많은 항목이 있어요");
                     }

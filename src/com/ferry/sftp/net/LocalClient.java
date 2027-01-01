@@ -64,6 +64,7 @@ public class LocalClient extends RemoteClient {
         e.size = a.isDirectory() ? 0 : a.size();
         e.mtime = a.lastModifiedTime().toMillis();
         e.link = a.isSymbolicLink();
+        if (a.fileKey() != null) e.identity = a.fileKey().toString();
         return e;
     }
 
@@ -102,7 +103,17 @@ public class LocalClient extends RemoteClient {
 
     @Override
     public void deleteEmptyDir(String path) throws IOException {
-        deleteFile(path);
+        Path directory = checked(path, false).toPath();
+        try (java.nio.file.DirectoryStream<Path> parent = Files.newDirectoryStream(directory.getParent())) {
+            if (parent instanceof java.nio.file.SecureDirectoryStream) {
+                ((java.nio.file.SecureDirectoryStream<Path>) parent).deleteDirectory(directory.getFileName());
+            } else {
+                if (!Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS)) {
+                    throw new IOException("삭제할 폴더가 변경됐어요: " + path);
+                }
+                Files.delete(directory);
+            }
+        }
     }
 
     @Override

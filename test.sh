@@ -12,7 +12,7 @@ export PATH="$JAVA17:$PATH"
 command -v mvn >/dev/null || { echo "Apache Maven 3.8+ is required" >&2; exit 1; }
 app_classes="${FERRY_TEST_APP_JAR:-$PWD/build/app-classes.jar}"
 [ -f "$app_classes" ] && [ -f build/app-unsigned.apk ] || {
-  echo "Run bash build.sh first; tests reuse its classes and linked Android resources" >&2; exit 1;
+  echo "Run bash build.sh --unsigned first; tests reuse its classes and linked Android resources" >&2; exit 1;
 }
 app_classes="$(cd "$(dirname "$app_classes")" && pwd)/$(basename "$app_classes")"
 mkdir -p build/test-config/com/android/tools build/tests/java-tmp

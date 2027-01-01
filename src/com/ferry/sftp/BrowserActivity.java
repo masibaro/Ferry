@@ -1,6 +1,7 @@
 package com.ferry.sftp;
 
 import android.app.Activity;
+import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.ContentValues;
@@ -87,6 +88,7 @@ public class BrowserActivity extends Activity {
     private boolean notifAsked;
     private final List<Uri> pendingUploads = new ArrayList<>();
     private boolean checkingUpload;
+    private String uploadPickerDirectory;
     private Bundle restoredFolder;
     private int nightMode;
 
@@ -1359,9 +1361,16 @@ public class BrowserActivity extends Activity {
         new Ui.Sheet(this, "추가", null)
                 .item(R.drawable.ic_new_folder, "새 폴더", false, this::newFolder)
                 .item(R.drawable.ic_upload, "기기에서 파일 업로드", false, () -> {
+                    if (cwd == null || checkingUpload) return;
+                    uploadPickerDirectory = cwd;
                     Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
                             .setType("*/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
-                    startActivityForResult(i, REQ_UPLOAD);
+                    try {
+                        startActivityForResult(i, REQ_UPLOAD);
+                    } catch (ActivityNotFoundException error) {
+                        uploadPickerDirectory = null;
+                        fail("파일 선택기를 열 수 없어요", error);
+                    }
                 })
                 .show();
     }
@@ -1657,13 +1666,14 @@ public class BrowserActivity extends Activity {
                 if (folder != null) {
                     RemoteClient.publishDirectory(c, unique(c, dest, folder), prog, extract);
                 } else {
-                    RemoteClient.withTemporaryDirectory(c, dest, root -> {
+                    String remaining = RemoteClient.withTemporaryDirectory(c, dest, root -> {
                         extract.write(root);
                         for (RemoteEntry item : c.list(root)) {
                             if (!prog.update(0)) throw new RemoteClient.Cancelled();
                             RemoteClient.pasteEntry(c, item, c, unique(c, dest, item.name), true, null, prog);
                         }
                     });
+                    if (remaining != null) t.warning = "정리할 수 없는 임시 폴더가 남아 있어요: " + remaining;
                 }
                 App.ui(() -> Ui.toast(this, "압축을 풀었어요"));
             } finally {
@@ -1741,8 +1751,7 @@ public class BrowserActivity extends Activity {
             App.io(() -> {
                 try {
                     String target = Paths.child(Paths.parent(e.path), name);
-                    if (client.exists(target)) throw new IOException("같은 이름이 이미 있어요");
-                    client.rename(e.path, target);
+                    client.renameToAbsent(e.path, target, e);
                     App.ui(() -> load(cwd));
                 } catch (Exception x) {
                     fail("이름을 바꿀 수 없어요", x);
@@ -1815,10 +1824,7 @@ public class BrowserActivity extends Activity {
                                     task.idx = ++index;
                                     task.current = item.source.name + " → " + Paths.name(item.target);
                                     if (item.source.path.equals(item.target)) continue;
-                                    if (!FileOperations.same(connection.stat(item.source.path), item.source)
-                                            || connection.exists(item.target)) throw new IOException("원본 또는 대상이 변경됐어요: " + item.target);
-                                    task.checkpoint();
-                                    connection.rename(item.source.path, item.target);
+                                    connection.renameToAbsent(item.source.path, item.target, item.source);
                                     Task.FileBatch batch = task.fileBatch();
                                     batch.add(item.source.path + " → " + item.target);
                                     task.completeFiles(batch);
@@ -1963,8 +1969,7 @@ public class BrowserActivity extends Activity {
                     Ui.confirm(this, "부분 다운로드 정리", "이어받기용 부분 파일을 지워요. 이미 저장한 파일은 유지돼요.",
                             "부분 파일 지우기", true, () -> App.io(() -> {
                                 try {
-                                    if (Transfers.queued() > 0) throw new IOException("전송이 시작됐어요. 완료 후 다시 시도하세요.");
-                                    DownloadPlan.clear(downloadBase(this));
+                                    Transfers.clearPartials(this);
                                     App.ui(() -> Ui.toast(this, "부분 파일을 정리했어요"));
                                 } catch (IOException error) { fail("부분 파일을 지울 수 없어요", error); }
                             }));
@@ -2026,7 +2031,8 @@ public class BrowserActivity extends Activity {
     }
 
     private void paste() {
-        final List<RemoteEntry> items = new ArrayList<>(App.Clip.items);
+        final List<RemoteEntry> items = new ArrayList<>();
+        for (RemoteEntry item : App.Clip.items) items.add(DualPaneTransfer.snapshot(item));
         final Server src = App.Clip.server;
         final boolean cut = App.Clip.cut;
         final int clipRevision = App.Clip.revision;
@@ -2135,6 +2141,9 @@ public class BrowserActivity extends Activity {
                 for (RemoteEntry e : items) t.total += sizeOf(sc, e, t);
             }
             RemoteClient.Progress prog = t::progress;
+            boolean verify = Store.get(this).pref("verify_transfer", 0) == 1;
+            VerifiedMove.Journal journal = (original, temporary) -> t.recovery("move", src.id,
+                    entryPaths(items) + "\n이동 원본 임시 경로: " + temporary, server.label() + ":" + dest);
             int i = 0;
             for (RemoteEntry e : items) {
                 t.checkpoint();
@@ -2164,26 +2173,25 @@ public class BrowserActivity extends Activity {
                         Task.FileBatch batch = t.fileBatch();
                         batch.add(path);
                         t.completeFiles(batch);
-                    }, Store.get(this).pref("verify_transfer", 0) == 1);
-                    if (cut && sc.stat(e.path) != null) t.warning = "건너뛴 항목은 원래 폴더에 남아 있어요.";
+                    }, verify, journal);
+                    if (cut && sc.stat(e.path) != null) t.warning = "건너뛴 항목과 정리할 수 없는 폴더는 원래 위치에 남아 있어요.";
                     continue;
                 }
                 String target = replace == null ? unique(dst, dest, e.name) : original;
                 Task.FileBatch batch = t.fileBatch();
                 if (rename) collectMovedFiles(sc, e, Paths.name(target), t, batch);
-                RemoteClient.pasteEntry(sc, e, dst, target, rename, replace, prog, file -> {
+                java.util.function.Consumer<String> writing = file -> {
                     t.current = file;
                     batch.add(file);
-                }, () -> {
-                    t.completeFiles(batch);
-                }, Store.get(this).pref("verify_transfer", 0) == 1);
+                };
+                Runnable published = () -> t.completeFiles(batch);
                 if (cut && !rename) {
-                    t.checkpoint();
-                    if (!RemoteClient.sameEntry(sc.stat(e.path), e)) {
-                        throw new IOException("복사본은 저장됐지만 원본이 변경되어 지우지 않았어요: " + e.path);
-                    }
-                    t.checkpoint();
-                    FileOperations.delete(sc, e, t::checkpoint, path -> {});
+                    VerifiedMove.copyAndRemove(sc, e, dst, target, original, replace, t::checkpoint, prog, writing,
+                            published, journal);
+                    if (sc.stat(e.path) != null) t.warning = "정리할 수 없는 폴더는 원래 위치에 남아 있어요.";
+                } else {
+                    RemoteClient.pasteEntry(rename ? sc : FileOperations.checkedSource(sc, e, t::checkpoint), e, dst, target,
+                            rename, replace, prog, writing, published, verify);
                 }
             }
         }, true);
@@ -2216,26 +2224,32 @@ public class BrowserActivity extends Activity {
 
     private void uploadUris(final List<Uri> uris) {
         final String dest = cwd;
+        if (dest == null || uris.isEmpty() || checkingUpload) return;
         final int request = gen;
-        final boolean pending = pendingUploads.equals(uris);
+        final List<Uri> chosen = new ArrayList<>(uris);
+        final boolean pending = pendingUploads.equals(chosen);
         checkingUpload = true;
         updatePending();
         App.io(() -> {
             try {
                 RemoteClient c = App.connected(this, server);
+                FileOperations.UploadTarget folder = FileOperations.UploadTarget.inspect(c, dest);
+                List<String> names = new ArrayList<>();
                 Map<String, RemoteEntry> conflicts = new LinkedHashMap<>();
-                for (Uri u : uris) {
+                for (Uri u : chosen) {
                     String name = queryName(u);
-                    RemoteEntry existing = c.stat(Paths.child(dest, name));
-                    if (existing != null) conflicts.put(name, existing);
+                    names.add(name);
+                    RemoteEntry existing = c.stat(Paths.child(folder.directory, name));
+                    if (existing != null) conflicts.put(name, DualPaneTransfer.snapshot(existing));
                 }
+                UploadReview review = new UploadReview(chosen, names, conflicts, folder, request, pending);
                 App.ui(() -> {
                     if (isFinishing() || isDestroyed()) return;
                     checkingUpload = false;
                     updatePending();
-                    if (gen != request || !dest.equals(cwd) || (pending && !pendingUploads.equals(uris))) return;
-                    if (conflicts.isEmpty()) doUpload(uris, dest, Collections.emptyMap());
-                    else confirmUpload(uris, dest, conflicts);
+                    if (!isCurrentUpload(review)) return;
+                    if (conflicts.isEmpty()) doUpload(review, FileOperations.Conflict.KEEP_BOTH);
+                    else confirmUpload(review);
                 });
             } catch (IOException | IllegalArgumentException e) {
                 App.ui(() -> {
@@ -2248,7 +2262,32 @@ public class BrowserActivity extends Activity {
         });
     }
 
-    private void confirmUpload(List<Uri> uris, String dest, Map<String, RemoteEntry> conflicts) {
+    private static final class UploadReview {
+        final List<Uri> uris;
+        final List<String> names;
+        final Map<String, RemoteEntry> conflicts;
+        final FileOperations.UploadTarget folder;
+        final int generation;
+        final boolean pending;
+
+        UploadReview(List<Uri> uris, List<String> names, Map<String, RemoteEntry> conflicts,
+                     FileOperations.UploadTarget folder, int generation, boolean pending) {
+            this.uris = uris;
+            this.names = names;
+            this.conflicts = conflicts;
+            this.folder = folder;
+            this.generation = generation;
+            this.pending = pending;
+        }
+    }
+
+    private boolean isCurrentUpload(UploadReview review) {
+        return !isFinishing() && !isDestroyed() && gen == review.generation && review.folder.requested.equals(cwd)
+                && (!review.pending || pendingUploads.equals(review.uris));
+    }
+
+    private void confirmUpload(UploadReview review) {
+        Map<String, RemoteEntry> conflicts = review.conflicts;
         LinearLayout box = Ui.card(this);
         box.setPadding(Ui.dp(20), Ui.dp(18), Ui.dp(20), Ui.dp(14));
         final android.app.Dialog d = Ui.dialog(this, box, false);
@@ -2260,58 +2299,61 @@ public class BrowserActivity extends Activity {
         box.addView(msg);
         box.addView(Ui.button(this, "이름 뒤에 숫자 붙여서 저장", true, v -> {
             d.dismiss();
-            doUpload(uris, dest, Collections.emptyMap());
+            doUpload(review, FileOperations.Conflict.KEEP_BOTH);
         }), Ui.lp(-1, -2));
         box.addView(Ui.space(this, 8));
         box.addView(Ui.button(this, "같은 이름 건너뛰기", false, v -> {
             d.dismiss();
-            doUpload(uris, dest, conflicts, true);
+            doUpload(review, FileOperations.Conflict.SKIP);
         }), Ui.lp(-1, -2));
         box.addView(Ui.space(this, 8));
         box.addView(Ui.button(this, "덮어쓰기", false, v -> {
             for (RemoteEntry item : conflicts.values()) {
-                if (item.dir) {
-                    Ui.toast(this, "폴더는 업로드 파일로 교체하지 않아요. 번호 붙이기 또는 건너뛰기를 선택하세요.");
+                if (item.dir || item.link) {
+                    Ui.toast(this, "폴더나 링크는 업로드 파일로 교체하지 않아요. 번호 붙이기 또는 건너뛰기를 선택하세요.");
                     return;
                 }
             }
             d.dismiss();
-            doUpload(uris, dest, conflicts);
+            doUpload(review, FileOperations.Conflict.REPLACE);
         }), Ui.lp(-1, -2));
         box.addView(Ui.space(this, 8));
         box.addView(Ui.button(this, "취소", false, v -> d.dismiss()), Ui.lp(-1, -2));
         d.show();
     }
 
-    private void doUpload(final List<Uri> uris, final String dest, final Map<String, RemoteEntry> overwrite) {
-        doUpload(uris, dest, overwrite, false);
-    }
-
-    private void doUpload(final List<Uri> uris, final String dest, final Map<String, RemoteEntry> overwrite, boolean skip) {
+    private void doUpload(UploadReview review, FileOperations.Conflict policy) {
+        if (!isCurrentUpload(review)) return;
+        String dest = review.folder.directory;
         boolean queued = runTask("업로드", t -> {
             RemoteClient c = App.connected(this, server);
+            review.folder.check(c);
             StringBuilder source = new StringBuilder();
-            for (Uri uri : uris) source.append(uri).append('\n');
+            for (Uri uri : review.uris) source.append(uri).append('\n');
             t.recovery("upload", server.id, source.toString(), dest);
-            t.count = uris.size();
-            for (Uri u : uris) t.total += querySize(u);
+            t.count = review.uris.size();
+            for (Uri u : review.uris) t.total += querySize(u);
             RemoteClient.Progress prog = t::progress;
-            int i = 0;
             Set<String> replaced = new HashSet<>();
-            for (Uri u : uris) {
+            for (int i = 0; i < review.uris.size(); i++) {
                 t.checkpoint();
-                t.idx = ++i;
-                String name = queryName(u);
-                if (skip && (overwrite.containsKey(name) || c.exists(Paths.child(dest, name)))) {
+                review.folder.check(c);
+                t.idx = i + 1;
+                Uri u = review.uris.get(i);
+                String name = review.names.get(i);
+                if (policy == FileOperations.Conflict.SKIP
+                        && (review.conflicts.containsKey(name) || c.exists(Paths.child(dest, name)))) {
                     t.warning = "같은 이름의 업로드 항목을 건너뛰었어요.";
                     continue;
                 }
                 t.current = name;
                 try (InputStream in = getContentResolver().openInputStream(u)) {
                     if (in == null) throw new IOException("공유 파일을 열 수 없어요");
-                    RemoteEntry existing = replaced.add(name) ? overwrite.get(name) : null;
+                    RemoteEntry existing = policy == FileOperations.Conflict.REPLACE && replaced.add(name)
+                            ? review.conflicts.get(name) : null;
                     String target = existing != null ? Paths.child(dest, name) : unique(c, dest, name);
                     RemoteClient.uploadEntry(in, c, target, existing, prog,
+                            path -> review.folder.check(c), path -> review.folder.check(c),
                             Store.get(this).pref("verify_transfer", 0) == 1);
                     Task.FileBatch batch = t.fileBatch();
                     batch.add(u + " → " + target);
@@ -2320,7 +2362,7 @@ public class BrowserActivity extends Activity {
             }
         }, true);
         if (queued) {
-            pendingUploads.removeAll(uris);
+            pendingUploads.removeAll(review.uris);
             updatePending();
         }
     }
@@ -2362,10 +2404,20 @@ public class BrowserActivity extends Activity {
             }
             return;
         }
-        if (req != REQ_UPLOAD || res != RESULT_OK || data == null) return;
+        if (req != REQ_UPLOAD) return;
+        String requested = uploadPickerDirectory;
+        uploadPickerDirectory = null;
+        if (res != RESULT_OK || data == null) return;
+        if (requested == null || !requested.equals(cwd)) {
+            Ui.toast(this, "업로드 대상 폴더를 다시 선택해 주세요.");
+            return;
+        }
         List<Uri> uris = new ArrayList<>();
         if (data.getClipData() != null) {
-            for (int i = 0; i < data.getClipData().getItemCount(); i++) uris.add(data.getClipData().getItemAt(i).getUri());
+            for (int i = 0; i < data.getClipData().getItemCount(); i++) {
+                Uri uri = data.getClipData().getItemAt(i).getUri();
+                if (uri != null) uris.add(uri);
+            }
         } else if (data.getData() != null) {
             uris.add(data.getData());
         }
@@ -2420,11 +2472,11 @@ public class BrowserActivity extends Activity {
         }, false);
     }
 
-    private static File downloadBase(Context app) {
+    static File downloadBase(Context app) {
         return new File(app.getFilesDir(), "downloads");
     }
 
-    private static Body downloadRetry(Context app, Server profile, String planId) {
+    static Body downloadRetry(Context app, Server profile, String planId) {
         return task -> {
             Server saved = Store.get(app).server(profile.id);
             if (saved == null) {

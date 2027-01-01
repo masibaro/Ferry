@@ -42,7 +42,23 @@ public abstract class RemoteClient implements Closeable {
 
     public abstract void deleteFile(String path) throws IOException;
 
+    public void deleteFile(RemoteEntry expected) throws IOException {
+        if (expected.dir && !expected.link || !sameEntry(stat(expected.path), expected)) {
+            throw new IOException("삭제할 파일이 변경됐어요: " + expected.path);
+        }
+        deleteFile(expected.path);
+    }
+
+    /** Must never remove children. Backends without this operation must fail closed. */
     public abstract void deleteEmptyDir(String path) throws IOException;
+
+    public boolean supportsEmptyDirectoryDelete() { return true; }
+
+    public void renameToAbsent(String from, String to, RemoteEntry expected) throws IOException {
+        if (exists(to)) throw new IOException("대상 경로에 새 항목이 생겼어요: " + to);
+        if (!sameEntry(stat(from), expected)) throw new IOException("이름을 바꿀 항목이 변경됐어요: " + from);
+        rename(from, to);
+    }
 
     /** Caller must close the returned stream. */
     public abstract InputStream open(String path, long offset) throws IOException;
@@ -79,29 +95,35 @@ public abstract class RemoteClient implements Closeable {
 
     public static void copyTree(RemoteClient src, RemoteEntry e, RemoteClient dst, String dstPath, Progress p)
             throws IOException {
-        copyTree(src, e, dst, dstPath, Paths.name(dstPath), p, path -> {}, false);
+        copyTree(src, e, dst, dstPath, Paths.name(dstPath), p, path -> {}, false, null);
     }
 
     private static void copyTree(RemoteClient src, RemoteEntry e, RemoteClient dst, String dstPath,
-                                 String displayPath, Progress p, Consumer<String> file, boolean verifyContent) throws IOException {
+                                 String displayPath, Progress p, Consumer<String> file, boolean verifyContent,
+                                 Consumer<RemoteEntry> staged) throws IOException {
         if (p != null && !p.update(0)) throw new Cancelled();
         if (e.dir && !e.link) {
             dst.mkdir(dstPath);
+            if (staged != null) staged.accept(dst.stat(dstPath));
             for (RemoteEntry c : src.list(e.path)) {
-                copyTree(src, c, dst, Paths.child(dstPath, c.name), displayPath + "/" + c.name, p, file, verifyContent);
+                copyTree(src, c, dst, Paths.child(dstPath, c.name), displayPath + "/" + c.name, p, file, verifyContent, null);
             }
         } else {
             file.accept(displayPath);
             try (InputStream in = src.open(e.path, 0)) {
-                transfer(in, dst, dstPath, e.link ? -1 : e.size, p, displayPath, verifyContent);
+                transfer(in, dst, dstPath, e.link ? -1 : e.size, p, displayPath, verifyContent, staged);
             }
             if (!e.link && !sameEntry(src.stat(e.path), e)) throw new IOException("복사 중 원본이 변경됐어요: " + displayPath);
-            if (e.mtime > 0 && dst.supportsTimestamps()) dst.setModificationTime(dstPath, e.mtime);
+            if (e.mtime > 0 && dst.supportsTimestamps()) {
+                dst.setModificationTime(dstPath, e.mtime);
+                if (staged != null) staged.accept(dst.stat(dstPath));
+            }
         }
     }
 
     private static void transfer(InputStream input, RemoteClient dst, String target, long expectedSize,
-                                 Progress progress, String displayPath, boolean verifyContent) throws IOException {
+                                 Progress progress, String displayPath, boolean verifyContent,
+                                 Consumer<RemoteEntry> staged) throws IOException {
         MessageDigest hash = verifyContent ? digest() : null;
         long[] bytes = {0};
         boolean[] ended = {false};
@@ -126,11 +148,12 @@ public abstract class RemoteClient implements Closeable {
             }
         };
         dst.upload(measured, target, progress);
+        RemoteEntry saved = dst.stat(target);
+        if (staged != null) staged.accept(saved);
         if (!ended[0] && measured.read() != -1) {
             throw new IOException("원본을 끝까지 전송하지 못했어요: " + displayPath);
         }
         if (progress != null && !progress.update(0)) throw new Cancelled();
-        RemoteEntry saved = dst.stat(target);
         if (saved == null || saved.dir || saved.size != bytes[0]
                 || (expectedSize >= 0 && expectedSize != bytes[0])) {
             throw new IOException("파일 크기 검증에 실패했어요: " + displayPath);
@@ -155,8 +178,16 @@ public abstract class RemoteClient implements Closeable {
     public static void pasteEntry(RemoteClient src, RemoteEntry entry, RemoteClient dst, String target,
                                   boolean moveByRename, RemoteEntry replace, Progress progress,
                                   Consumer<String> file, Runnable published, boolean verifyContent) throws IOException {
-        publish(dst, target, moveByRename ? entry.path : null, replace, progress,
-                staged -> copyTree(src, entry, dst, staged, Paths.name(target), progress, file, verifyContent), published);
+        pasteEntry(src, entry, dst, target, moveByRename, replace, progress, file, published, verifyContent, path -> {});
+    }
+
+    public static void pasteEntry(RemoteClient src, RemoteEntry entry, RemoteClient dst, String target,
+                                  boolean moveByRename, RemoteEntry replace, Progress progress,
+                                  Consumer<String> file, Runnable published, boolean verifyContent,
+                                  Stage beforePublish) throws IOException {
+        publish(dst, target, moveByRename ? entry : null, replace, progress,
+                (staged, created) -> copyTree(src, entry, dst, staged, Paths.name(target), progress, file, verifyContent, created),
+                beforePublish, published);
     }
 
     private static MessageDigest digest() {
@@ -201,94 +232,176 @@ public abstract class RemoteClient implements Closeable {
     public static void uploadEntry(InputStream input, RemoteClient dst, String target,
                                    RemoteEntry replace, Progress progress, Stage verifyOriginal,
                                    boolean verifyContent) throws IOException {
-        publish(dst, target, null, replace, progress, staged -> {
-            transfer(input, dst, staged, -1, progress, Paths.name(target), verifyContent);
+        uploadEntry(input, dst, target, replace, progress, verifyOriginal, path -> {}, verifyContent);
+    }
+
+    public static void uploadEntry(InputStream input, RemoteClient dst, String target,
+                                   RemoteEntry replace, Progress progress, Stage verifyOriginal,
+                                   Stage verifyDestination, boolean verifyContent) throws IOException {
+        if (replace != null && (replace.dir || replace.link || !target.equals(replace.path))) {
+            throw new IOException("업로드는 확인한 일반 파일만 교체할 수 있어요");
+        }
+        publish(dst, target, null, replace, progress, (staged, created) -> {
+            transfer(input, dst, staged, -1, progress, Paths.name(target), verifyContent, created);
             verifyOriginal.write(target);
-        }, () -> {});
+        }, verifyDestination, () -> {});
     }
 
     public static void publishDirectory(RemoteClient dst, String target, Progress progress, Stage stage)
             throws IOException {
-        publish(dst, target, null, null, progress, path -> {
+        publish(dst, target, null, null, progress, (path, created) -> {
             dst.mkdir(path);
+            created.accept(dst.stat(path));
             stage.write(path);
-        }, () -> {});
+        }, path -> {}, () -> {});
     }
 
-    public static void withTemporaryDirectory(RemoteClient client, String parent, Stage work) throws IOException {
+    /** Returns the directory kept on a backend that cannot remove an empty folder safely. */
+    public static String withTemporaryDirectory(RemoteClient client, String parent, Stage work) throws IOException {
         String path = temporaryPath(client, parent);
         client.mkdir(path);
+        RemoteEntry created = client.stat(path);
         try {
             work.write(path);
         } catch (IOException | RuntimeException error) {
             try {
-                removeTemporaryDirectory(client, path);
+                removeTemporary(client, path, created);
             } catch (IOException | RuntimeException cleanup) {
                 error.addSuppressed(cleanup);
+                throw temporaryKept(path, error);
             }
             throw error;
         }
-        removeTemporaryDirectory(client, path);
+        RemoteEntry remaining = client.stat(path);
+        if (remaining == null) return null;
+        if (!sameStagingRoot(remaining, created)) throw temporaryKept(path, null);
+        if (!client.supportsEmptyDirectoryDelete()) return path;
+        try {
+            client.deleteEmptyDir(path);
+        } catch (IOException error) {
+            throw temporaryKept(path, error);
+        }
+        return null;
     }
 
-    private static void removeTemporaryDirectory(RemoteClient client, String path) throws IOException {
-        RemoteEntry directory = client.stat(path);
-        if (directory != null) client.delete(directory);
+    private static boolean sameStagingRoot(RemoteEntry current, RemoteEntry created) {
+        if (current == null || created == null) return false;
+        if (!created.dir) return sameEntry(current, created);
+        return current.dir && !current.link && current.identity.equals(created.identity);
+    }
+
+    private static void removeTemporary(RemoteClient client, String path, RemoteEntry created) throws IOException {
+        RemoteEntry current = client.stat(path);
+        if (current == null) return;
+        if (!sameStagingRoot(current, created) || current.dir && !client.supportsEmptyDirectoryDelete()) {
+            throw temporaryKept(path, null);
+        }
+        if (current.dir) client.delete(current);
+        else client.deleteFile(current);
+    }
+
+    private static IOException temporaryKept(String path, Throwable error) {
+        return new IOException("임시 항목을 안전하게 정리할 수 없어요. 경로를 확인하세요: " + path, error);
     }
 
     public interface Stage {
         void write(String path) throws IOException;
     }
 
-    private static void publish(RemoteClient dst, String target, String source, RemoteEntry replace,
-                                Progress progress, Stage stage, Runnable published) throws IOException {
+    private interface Preparation {
+        void write(String path, Consumer<RemoteEntry> created) throws IOException;
+    }
+
+    private static void publish(RemoteClient dst, String target, RemoteEntry source, RemoteEntry replace,
+                                Progress progress, Preparation stage, Stage beforePublish,
+                                Runnable published) throws IOException {
         String dir = Paths.parent(target);
-        String staged = source != null ? source : temporaryPath(dst, dir);
+        String staged = source != null ? source.path : temporaryPath(dst, dir);
+        RemoteEntry[] created = {null};
         String backup = null;
+        RemoteEntry backedUp = null;
+        boolean stagingAttempted = false;
+        boolean backupAcknowledged = false;
+        boolean publicationAttempted = false;
         try {
             if (progress != null && !progress.update(0)) throw new Cancelled();
-            if (source == null) stage.write(staged);
-            if (progress != null && !progress.update(0)) throw new Cancelled();
-            if (!sameEntry(dst.stat(target), replace)) {
-                throw new IOException("대상 항목이 변경됐어요. 새로고침한 뒤 다시 시도해 주세요");
+            if (!sameEntry(dst.stat(target), replace)) throw targetChanged();
+            if (source == null) {
+                stagingAttempted = true;
+                stage.write(staged, entry -> created[0] = entry);
             }
+            RemoteEntry ready = dst.stat(staged);
+            if (source != null ? !sameEntry(ready, source) : !sameStagingRoot(ready, created[0])) {
+                throw targetChanged();
+            }
+            if (progress != null && !progress.update(0)) throw new Cancelled();
+            if (!sameEntry(dst.stat(target), replace)) throw targetChanged();
             if (replace != null) {
                 String path = temporaryPath(dst, dir);
                 if (progress != null && !progress.update(0)) throw new Cancelled();
-                dst.rename(target, path);
+                if (!sameEntry(dst.stat(target), replace)) throw targetChanged();
                 backup = path;
+                dst.renameToAbsent(target, backup, replace);
+                backupAcknowledged = true;
+                backedUp = dst.stat(backup);
+                if (!sameAfterRename(backedUp, replace)) throw targetChanged();
             }
-            try {
-                if (progress != null && !progress.update(0)) throw new Cancelled();
-                dst.rename(staged, target);
-            } catch (IOException | RuntimeException error) {
-                if (backup != null) {
-                    try {
-                        if (dst.exists(target)) throw new IOException("대상 경로에 새 항목이 생겼어요");
-                        dst.rename(backup, target);
-                    } catch (IOException | RuntimeException recovery) {
-                        error.addSuppressed(recovery);
-                        throw new IOException("이전 항목을 복원하지 못했어요. 백업 위치: " + backup, error);
-                    }
-                }
-                throw error;
-            }
+            if (progress != null && !progress.update(0)) throw new Cancelled();
+            beforePublish.write(staged);
+            publicationAttempted = true;
+            dst.renameToAbsent(staged, target, ready);
         } catch (IOException | RuntimeException error) {
-            if (source == null) {
+            IOException unresolved = null;
+            if (backup != null) {
                 try {
-                    RemoteEntry partial = dst.stat(staged);
-                    if (partial != null) dst.delete(partial);
+                    RemoteEntry saved = dst.stat(backup);
+                    RemoteEntry current = dst.stat(target);
+                    if (saved == null && !backupAcknowledged && sameEntry(current, replace)) {
+                        // The backup rename did not take effect.
+                    } else if (saved != null && current == null && sameAfterRename(saved, replace)) {
+                            try {
+                                dst.renameToAbsent(backup, target, saved);
+                            } catch (IOException restore) {
+                                if (dst.stat(backup) != null || !sameAfterRename(dst.stat(target), saved)) throw restore;
+                            }
+                    } else {
+                        throw targetChanged();
+                    }
+                } catch (IOException | RuntimeException recovery) {
+                    error.addSuppressed(recovery);
+                    unresolved = new IOException("이전 항목의 복구 상태를 확인하세요. 대상: " + target
+                            + " · 백업: " + backup, error);
+                }
+            } else if (publicationAttempted) {
+                try {
+                    if (dst.stat(staged) == null && dst.stat(target) != null) {
+                        unresolved = new IOException("저장 결과를 확인할 수 없어요. 대상: " + target, error);
+                    }
+                } catch (IOException | RuntimeException recovery) {
+                    error.addSuppressed(recovery);
+                    unresolved = new IOException("저장 결과를 확인할 수 없어요. 대상: " + target + " · 임시: " + staged, error);
+                }
+            }
+            if (stagingAttempted) {
+                try {
+                    removeTemporary(dst, staged, created[0]);
                 } catch (IOException | RuntimeException cleanup) {
                     error.addSuppressed(cleanup);
+                    if (unresolved == null) unresolved = temporaryKept(staged, error);
                 }
             }
+            if (unresolved != null) throw unresolved;
             throw error;
         }
         published.run();
         if (backup != null) {
             try {
                 RemoteEntry old = dst.stat(backup);
-                if (old != null) dst.delete(old);
+                if (old != null) {
+                    if (!sameEntry(old, backedUp) || old.dir && !dst.supportsEmptyDirectoryDelete()) throw targetChanged();
+                    if (old.dir) dst.delete(old);
+                    else dst.deleteFile(old);
+                }
             } catch (IOException error) {
                 throw new IOException("새 항목은 저장됐지만 이전 항목의 임시 백업을 지우지 못했어요: " + backup, error);
             }
@@ -303,6 +416,16 @@ public abstract class RemoteClient implements Closeable {
 
     public static boolean sameEntry(RemoteEntry a, RemoteEntry b) {
         if (a == null || b == null) return a == b;
-        return a.dir == b.dir && a.link == b.link && a.size == b.size && a.mtime == b.mtime;
+        return sameAfterRename(a, b) && a.revision.equals(b.revision);
+    }
+
+    /** A provider may update its revision as part of the rename itself. */
+    public static boolean sameAfterRename(RemoteEntry a, RemoteEntry b) {
+        return a != null && b != null && a.dir == b.dir && a.link == b.link && a.size == b.size && a.mtime == b.mtime
+                && a.identity.equals(b.identity);
+    }
+
+    private static IOException targetChanged() {
+        return new IOException("대상 항목이 변경됐어요. 새로고침한 뒤 다시 시도해 주세요");
     }
 }

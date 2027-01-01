@@ -215,6 +215,40 @@ public class PasteTest {
     store.setPref("verify_transfer", 0);
   }
 
+  @Test public void aliasProfileClipboardCutDoesNotRemoveTheReplacement() throws Exception {
+    Context context = RuntimeEnvironment.getApplication();
+    Store store = Store.get(context);
+    File root = new File(store.server(Server.LOCAL_ID).startPath);
+    assertTrue(root.isDirectory() || root.mkdirs());
+    File file = new File(root, "aliased.txt");
+    java.nio.file.Files.write(file.toPath(), new byte[]{1, 2});
+    Server alias = Server.local(root.getPath());
+    alias.id = "local-alias-fixture";
+    var browser = Robolectric.buildActivity(BrowserActivity.class, new Intent().putExtra("id", "local")).setup();
+    var service = Robolectric.buildService(TransferService.class).create().startCommand(0, 1);
+    try {
+      BrowserActivity activity = browser.get();
+      java.lang.reflect.Field cwd = BrowserActivity.class.getDeclaredField("cwd");
+      cwd.setAccessible(true);
+      await(() -> root.getPath().equals(cwd.get(activity)));
+      App.Clip.set(alias, Collections.singletonList(new LocalClient(root.getPath()).stat(file.getPath())), true);
+      android.app.Dialog previous = org.robolectric.shadows.ShadowDialog.getLatestDialog();
+      Method paste = BrowserActivity.class.getDeclaredMethod("paste");
+      paste.setAccessible(true);
+      paste.invoke(activity);
+      await(() -> org.robolectric.shadows.ShadowDialog.getLatestDialog() != previous);
+      click(org.robolectric.shadows.ShadowDialog.getLatestDialog(), "덮어쓰기");
+      service.startCommand(0, 2);
+      await(() -> !store.history().isEmpty());
+      assertEquals(Store.Rec.FAILED, store.history().get(0).status);
+      assertArrayEquals(new byte[]{1, 2}, java.nio.file.Files.readAllBytes(file.toPath()));
+    } finally {
+      service.destroy();
+      browser.pause().stop().destroy();
+      App.drop(alias.id);
+    }
+  }
+
   private int visibility(BrowserActivity activity, String name) throws Exception {
     java.lang.reflect.Field field = BrowserActivity.class.getDeclaredField(name);
     field.setAccessible(true);

@@ -116,15 +116,85 @@ public class FileOperationsTest {
             Files.write(input.toPath(), new byte[]{1, 2});
             Files.write(new File(target, "same.txt").toPath(), new byte[]{3});
             LocalClient src = new LocalClient(from.getPath()), dst = new LocalClient(to.getPath());
+            File[] staged = {null};
             assertThrows(IOException.class, () -> FileOperations.merge(src, src.stat(source.getPath()), dst,
                     target.getPath(), true, false, FileOperations.Conflict.MERGE_KEEP_BOTH, () -> {}, bytes -> true,
                     path -> {
-                        try { Files.write(input.toPath(), new byte[]{4, 5, 6}); }
+                        try { Files.write(staged[0].toPath(), new byte[]{4, 5, 6}); }
                         catch (IOException error) { throw new RuntimeException(error); }
-                    }));
+                    }, false, (original, temporary) -> staged[0] = new File(temporary)));
             assertArrayEquals(new byte[]{3}, Files.readAllBytes(new File(target, "same.txt").toPath()));
             assertArrayEquals(new byte[]{1, 2}, Files.readAllBytes(new File(target, "same (1).txt").toPath()));
             assertArrayEquals(new byte[]{4, 5, 6}, Files.readAllBytes(input.toPath()));
+        } finally { remove(root); }
+    }
+
+    @Test public void cloudLikeMoveNeverDeletesDirectoryWithANewUnverifiedChild() throws Exception {
+        File root = root();
+        try {
+            File from = new File(root, "from"), to = new File(root, "to");
+            File source = new File(from, "folder"), target = new File(to, "folder");
+            assertTrue(source.mkdirs());
+            assertTrue(to.mkdirs());
+            Files.write(new File(source, "verified").toPath(), new byte[]{1});
+            LocalClient src = new LocalClient(from.getPath()) {
+                @Override public boolean supportsEmptyDirectoryDelete() { return false; }
+                @Override public void deleteEmptyDir(String path) { fail("No empty-only folder operation"); }
+                @Override public void delete(RemoteEntry entry) { fail("Must not recursively delete a staged cloud folder"); }
+                @Override public void deleteFile(String path) throws IOException {
+                    super.deleteFile(path);
+                    Files.write(new File(new File(path).getParentFile(), "arrived-late").toPath(), new byte[]{8});
+                }
+            };
+            LocalClient dst = new LocalClient(to.getPath());
+            VerifiedMove.copyAndRemove(src, src.stat(source.getPath()), dst, target.getPath(), target.getPath(), null,
+                    () -> {}, progress -> true, path -> {}, () -> {}, (original, temporary) -> {});
+            assertArrayEquals(new byte[]{8}, Files.readAllBytes(new File(source, "arrived-late").toPath()));
+            assertFalse(new File(source, "verified").exists());
+            assertArrayEquals(new byte[]{1}, Files.readAllBytes(new File(target, "verified").toPath()));
+        } finally { remove(root); }
+    }
+
+    @Test public void uploadReviewRejectsAChangedCanonicalDestination() throws Exception {
+        File root = root();
+        try {
+            File first = new File(root, "first"), next = new File(root, "next");
+            assertTrue(first.mkdir());
+            assertTrue(next.mkdir());
+            File[] current = {first};
+            LocalClient client = new LocalClient(root.getPath()) {
+                @Override public String canonicalDirectory(String path) { return current[0].getPath(); }
+            };
+            FileOperations.UploadTarget target = FileOperations.UploadTarget.inspect(client, root.getPath());
+            target.check(client);
+            assertThrows(IOException.class, () -> target.check(new LocalClient(root.getPath())));
+            current[0] = next;
+            assertThrows(IOException.class, () -> target.check(client));
+        } finally { remove(root); }
+    }
+
+    @Test public void aForeignTemporaryItemIsNotRenamedBackAsTheMoveSource() throws Exception {
+        File root = root();
+        try {
+            File source = new File(root, "original"), target = new File(root, "saved"), elsewhere = new File(root, "elsewhere");
+            Files.write(source.toPath(), new byte[]{1});
+            LocalClient client = new LocalClient(root.getPath());
+            File[] staged = {null};
+            IOException failure = assertThrows(IOException.class, () ->
+                    VerifiedMove.copyAndRemove(client, client.stat(source.getPath()), client, target.getPath(),
+                            target.getPath(), null, () -> {}, bytes -> true, path -> {}, () -> {
+                                try {
+                                    Files.move(staged[0].toPath(), elsewhere.toPath());
+                                    Files.write(staged[0].toPath(), new byte[]{8});
+                                } catch (IOException error) {
+                                    throw new RuntimeException(error);
+                                }
+                            }, (original, path) -> staged[0] = new File(path)));
+            assertTrue(failure.getMessage().contains(staged[0].getName()));
+            assertFalse(source.exists());
+            assertArrayEquals(new byte[]{8}, Files.readAllBytes(staged[0].toPath()));
+            assertArrayEquals(new byte[]{1}, Files.readAllBytes(elsewhere.toPath()));
+            assertArrayEquals(new byte[]{1}, Files.readAllBytes(target.toPath()));
         } finally { remove(root); }
     }
 

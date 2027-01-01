@@ -552,12 +552,13 @@ final class Store implements Server.HostKeys {
         List<Rec> work = readRecords(WORK);
         if (work.isEmpty()) return;
         List<Rec> all = history();
+        boolean recordHistory = sp.getInt("p:privacy_history", 1) == 1;
         for (Rec r : work) {
             r.error = Rec.RUNNING.equals(r.status)
                     ? "앱이 종료되어 결과를 확인할 수 없어요. 원본과 대상에 일부 변경이 남았을 수 있어요."
                     : "앱이 종료되어 대기 중이던 전송을 시작하지 못했어요.";
             r.status = Rec.INTERRUPTED;
-            all.add(0, r);
+            if (recordHistory) all.add(0, r);
         }
         if (!sp.edit().remove(WORK).putString(HISTORY, encodeRecords(capped(all))).commit()) {
             android.util.Log.w("Ferry", "Could not persist interrupted transfers");

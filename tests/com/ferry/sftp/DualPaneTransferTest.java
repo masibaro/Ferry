@@ -6,7 +6,6 @@ import com.ferry.sftp.net.RemoteEntry;
 import org.junit.Test;
 import java.io.File;
 import java.io.IOException;
-import java.io.InputStream;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -95,23 +94,28 @@ public class DualPaneTransferTest {
                 DualPaneTransfer.Plan plan = DualPaneTransfer.inspect(src, dst, Collections.singletonList(src.stat(input.getPath())),
                         from.getPath(), to.getPath(), false, true, () -> {});
                 boolean[] published = {false};
+                File[] staging = {null};
+                java.nio.file.attribute.FileTime originalTime = Files.getLastModifiedTime(input.toPath());
                 assertThrows(IOException.class, () -> DualPaneTransfer.execute(src, dst, plan, FileOperations.Conflict.KEEP_BOTH,
                         () -> { if (cancel && published[0]) throw new RemoteClient.Cancelled(); }, bytes -> true,
                         new DualPaneTransfer.Events() {
                             @Override public void starting(RemoteEntry entry, int index) {}
                             @Override public void writing(String path) {}
+                            @Override public void sourceStaged(String original, String temporary) { staging[0] = new File(temporary); }
                             @Override public void published(String path) {
                                 published[0] = true;
                                 if (!cancel) {
-                                    try { Files.write(input.toPath(), new byte[]{4, 5, 6}); }
-                                    catch (IOException error) { throw new RuntimeException(error); }
+                                    try {
+                                        Files.write(staging[0].toPath(), new byte[]{4, 5});
+                                        Files.setLastModifiedTime(staging[0].toPath(), originalTime);
+                                    } catch (IOException error) { throw new RuntimeException(error); }
                                 }
                             }
                         }, true));
                 assertTrue(input.exists());
                 assertTrue(published[0]);
                 assertArrayEquals(new byte[]{1, 2}, Files.readAllBytes(copied.toPath()));
-                if (!cancel) assertArrayEquals(new byte[]{4, 5, 6}, Files.readAllBytes(input.toPath()));
+                if (!cancel) assertArrayEquals(new byte[]{4, 5}, Files.readAllBytes(input.toPath()));
             } finally { FileOperationsTest.remove(root); }
         }
     }
@@ -151,7 +155,7 @@ public class DualPaneTransferTest {
             assertThrows(IOException.class, () -> DualPaneTransfer.execute(source, alias, plan, FileOperations.Conflict.REPLACE,
                     () -> {}, bytes -> true, events(published), true));
             assertArrayEquals(new byte[]{1, 2, 3}, Files.readAllBytes(file.toPath()));
-            assertEquals(Collections.singletonList(file.getPath()), published);
+            assertTrue(published.isEmpty());
             assertArrayEquals(new String[]{"data.txt"}, root.list());
         } finally { FileOperationsTest.remove(root); }
     }
@@ -184,12 +188,14 @@ public class DualPaneTransferTest {
             LocalClient src = new LocalClient(from.getPath()), dst = new LocalClient(to.getPath());
             DualPaneTransfer.Plan plan = DualPaneTransfer.inspect(src, dst, Collections.singletonList(src.stat(folder.getPath())),
                     from.getPath(), to.getPath(), false, true, () -> {});
+            File[] staging = {null};
             assertThrows(IOException.class, () -> DualPaneTransfer.execute(src, dst, plan, FileOperations.Conflict.KEEP_BOTH,
                     () -> {}, bytes -> true, new DualPaneTransfer.Events() {
                         @Override public void starting(RemoteEntry entry, int index) {}
                         @Override public void writing(String path) {}
+                        @Override public void sourceStaged(String original, String temporary) { staging[0] = new File(temporary); }
                         @Override public void published(String path) {
-                            try { Files.write(new File(nested, "new.txt").toPath(), new byte[]{2, 3}); }
+                            try { Files.write(new File(staging[0], "nested/new.txt").toPath(), new byte[]{2, 3}); }
                             catch (IOException error) { throw new RuntimeException(error); }
                         }
                     }, true));
@@ -199,51 +205,18 @@ public class DualPaneTransferTest {
         } finally { FileOperationsTest.remove(root); }
     }
 
-    @Test public void destinationIdentityCacheIsRefreshedAfterStagingAnAliasedSource() throws Exception {
+    @Test public void aliasProfileCannotRemoveTheOnlyEmptyDirectoryDuringMerge() throws Exception {
         File root = FileOperationsTest.root();
         try {
-            File file = new File(root, "data.txt");
-            Files.write(file.toPath(), new byte[]{1, 2, 3});
-            LocalClient source = new LocalClient(root.getPath());
-            LocalClient alias = new LocalClient(root.getPath()) {
-                RemoteEntry cached;
-                @Override public RemoteEntry stat(String path) throws IOException {
-                    RemoteEntry entry = super.stat(path);
-                    if (path.equals(file.getPath())) {
-                        if (entry != null) cached = DualPaneTransfer.snapshot(entry);
-                        else return cached;
-                    }
-                    return entry;
-                }
-                @Override public List<RemoteEntry> list(String path) throws IOException {
-                    cached = null;
-                    return super.list(path);
-                }
-                @Override public InputStream open(String path, long offset) throws IOException {
-                    if (path.equals(file.getPath()) && !file.exists() && cached != null) {
-                        for (File candidate : root.listFiles()) if (candidate.getName().startsWith("Ferry-move-")) {
-                            return super.open(candidate.getPath(), offset);
-                        }
-                    }
-                    return super.open(path, offset);
-                }
-            };
+            File folder = new File(root, "empty");
+            assertTrue(folder.mkdir());
+            LocalClient source = new LocalClient(root.getPath()), alias = new LocalClient(root.getPath());
             DualPaneTransfer.Plan plan = DualPaneTransfer.inspect(source, alias,
-                    Collections.singletonList(source.stat(file.getPath())), root.getPath(), root.getPath(), false, true, () -> {});
-            boolean[] refreshed = {false};
-            assertThrows(IOException.class, () -> DualPaneTransfer.execute(source, alias, plan, FileOperations.Conflict.REPLACE,
-                    () -> {}, bytes -> true, new DualPaneTransfer.Events() {
-                        @Override public void starting(RemoteEntry entry, int index) {}
-                        @Override public void writing(String path) {}
-                        @Override public void published(String path) {}
-                        @Override public void refreshDestination(RemoteClient client, String path, FileOperations.Check check) throws IOException {
-                            assertFalse(file.exists());
-                            refreshed[0] = true;
-                            client.list(root.getPath());
-                        }
-                    }, true));
-            assertTrue(refreshed[0]);
-            assertArrayEquals(new byte[]{1, 2, 3}, Files.readAllBytes(file.toPath()));
+                    Collections.singletonList(source.stat(folder.getPath())), root.getPath(), root.getPath(), false, true, () -> {});
+            assertThrows(IOException.class, () -> DualPaneTransfer.execute(source, alias, plan,
+                    FileOperations.Conflict.MERGE_KEEP_BOTH, () -> {}, bytes -> true, NONE, true));
+            assertTrue(folder.isDirectory());
+            assertArrayEquals(new String[]{"empty"}, root.list());
         } finally { FileOperationsTest.remove(root); }
     }
 

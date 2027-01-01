@@ -33,6 +33,8 @@ import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.VideoView;
 
+import com.ferry.sftp.net.Paths;
+import com.ferry.sftp.net.Server;
 import com.ferry.sftp.net.Subs;
 
 import java.io.ByteArrayOutputStream;
@@ -61,9 +63,12 @@ public class PlayerActivity extends Activity {
     private LinearLayout topBar;
     private MediaController controller;
     private ProgressBar spin;
+    private TextView titleView;
+    private View subtitleButton;
 
     private String[] subNames = new String[0];
     private String[] subUrls = new String[0];
+    private String subtitleChoice; // null: automatic, empty: off
     private int subIndex = -1;
     private int subRequest;
     private List<Subs.Cue> cues;
@@ -79,7 +84,8 @@ public class PlayerActivity extends Activity {
     private MediaPlayer player;
     private int speedIndex = 2, buffered;
     private boolean buffering;
-    private String streamUrl;
+    private InAppStream.Source stream;
+    private volatile int streamRequest;
     private TextView speedButton, playbackInfo, retryButton;
     private final Runnable slowStart = () -> {
         if (!prepared && !isFinishing() && !isDestroyed()) {
@@ -149,23 +155,16 @@ public class PlayerActivity extends Activity {
         viewMode = ViewMode.values()[savedViewMode >= 0 && savedViewMode < ViewMode.values().length ? savedViewMode : 0];
         playbackServer = getIntent().getStringExtra(InAppStream.SERVER);
         playbackPath = getIntent().getStringExtra(InAppStream.PATH);
-        if (playbackServer != null && playbackPath != null) {
-            playback = new PlaybackHistory(this);
-            resumePosition = playback.position(playbackServer, playbackPath);
-        }
-        String url = getIntent().getStringExtra("url");
-        streamUrl = url;
-        if (url == null || url.isEmpty()) {
-            Ui.toast(this, "재생할 스트림 주소가 없어요");
+        if (playbackServer == null || playbackPath == null || playbackPath.isEmpty()) {
+            Ui.toast(this, "재생할 파일 정보가 없어요");
             finish();
             return;
         }
-        String title = getIntent().getStringExtra("title");
-        String[] n = getIntent().getStringArrayExtra("subNames");
-        String[] u = getIntent().getStringArrayExtra("subUrls");
-        if (n != null && u != null && n.length == u.length) {
-            subNames = n;
-            subUrls = u;
+        playback = new PlaybackHistory(this);
+        resumePosition = playback.position(playbackServer, playbackPath);
+        if (b != null) {
+            resumePosition = b.getInt("playbackPosition", resumePosition);
+            subtitleChoice = b.getString("subtitleChoice");
         }
         subSize = store.pref("sub_size", 20);
         subBottom = store.pref("sub_bottom", 7);
@@ -240,11 +239,13 @@ public class PlayerActivity extends Activity {
         topBar.setPadding(Ui.dp(6), Ui.dp(6), Ui.dp(6), Ui.dp(18));
         topBar.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, new int[]{0xAA000000, 0}));
         topBar.addView(Ui.iconButton(this, R.drawable.ic_back, Color.WHITE, "뒤로", v -> finish()));
-        TextView t = Ui.ellipsized(Ui.text(this, title == null ? "" : title, 15, Color.WHITE, true),
+        titleView = Ui.ellipsized(Ui.text(this, Paths.name(playbackPath), 15, Color.WHITE, true),
                 android.text.TextUtils.TruncateAt.MIDDLE);
-        t.setPadding(Ui.dp(6), 0, Ui.dp(6), 0);
-        topBar.addView(t, Ui.weight(1));
-        if (subUrls.length > 0) topBar.addView(Ui.iconButton(this, R.drawable.ic_cc, Color.WHITE, "자막 설정", v -> showSettings()));
+        titleView.setPadding(Ui.dp(6), 0, Ui.dp(6), 0);
+        topBar.addView(titleView, Ui.weight(1));
+        subtitleButton = Ui.iconButton(this, R.drawable.ic_cc, Color.WHITE, "자막 설정", v -> showSettings());
+        subtitleButton.setVisibility(View.GONE);
+        topBar.addView(subtitleButton);
         if (supportsPip()) topBar.addView(Ui.iconButton(this, R.drawable.ic_pip, Color.WHITE, "작은 화면에서 재생", v -> enterPip()));
         viewButton = Ui.button(this, "View", false, v -> {
             viewMode = viewMode.next();
@@ -269,16 +270,44 @@ public class PlayerActivity extends Activity {
         controller = new MediaController(this);
         controller.setAnchorView(video);
         video.setMediaController(controller);
+        hideSystemBars();
+        showBar();
+    }
+
+    private boolean isCurrentStream(int request) {
+        return request == streamRequest && !isFinishing() && !isDestroyed();
+    }
+
+    private void startPlayback(int request, InAppStream.Source source) {
+        if (!isCurrentStream(request)) {
+            source.close();
+            return;
+        }
+        stream = source;
+        titleView.setText(source.title);
+        subNames = source.subtitleNames;
+        subUrls = source.subtitleUrls;
+        subtitleButton.setVisibility(subUrls.length > 0 ? View.VISIBLE : View.GONE);
+        if (source.subtitleError) Ui.toast(this, "같은 폴더의 자막을 모두 확인하지 못했어요");
+        try {
+            startForegroundService(new Intent(this, KeepAliveService.class));
+        } catch (IllegalStateException | SecurityException e) {
+            android.util.Log.w("Ferry", "Unable to start streaming foreground service", e);
+        }
+
         video.setOnPreparedListener(mp -> {
+            if (!isCurrentStream(request) || stream != source) return;
             player = mp;
             prepared = true;
             buffering = false;
             App.cancelUi(slowStart);
             mp.setOnBufferingUpdateListener((media, percent) -> {
+                if (!isCurrentStream(request) || player != media) return;
                 buffered = Math.max(0, Math.min(100, percent));
                 if (buffering) showBuffering();
             });
             mp.setOnInfoListener((media, what, extra) -> {
+                if (!isCurrentStream(request) || player != media) return false;
                 if (what == MediaPlayer.MEDIA_INFO_BUFFERING_START) {
                     buffering = true;
                     spin.setVisibility(View.VISIBLE);
@@ -298,7 +327,9 @@ public class PlayerActivity extends Activity {
             }
             restoringPosition = resumePosition > 0;
             if (restoringPosition) {
-                mp.setOnSeekCompleteListener(player -> restoringPosition = false);
+                mp.setOnSeekCompleteListener(media -> {
+                    if (isCurrentStream(request) && player == media) restoringPosition = false;
+                });
                 video.seekTo(resumePosition);
             }
             videoW = mp.getVideoWidth();
@@ -313,32 +344,35 @@ public class PlayerActivity extends Activity {
             showBar();
         });
         video.setOnCompletionListener(mp -> {
+            if (!isCurrentStream(request) || player != mp) return;
             restoringPosition = false;
             completed = true;
             resumePosition = 0;
             if (recorded) playback.checkpoint(playbackServer, playbackPath, 0);
         });
         video.setOnErrorListener((mp, what, extra) -> {
-            if (prepared) {
-                try { resumePosition = Math.max(0, video.getCurrentPosition()); }
+            if (!isCurrentStream(request) || stream != source || (player != null && player != mp)) return true;
+            if (prepared && !restoringPosition && !completed) {
+                try {
+                    int position = mp.getCurrentPosition();
+                    if (position > 0) {
+                        resumePosition = position;
+                        if (recorded) playback.checkpoint(playbackServer, playbackPath, position);
+                    }
+                }
                 catch (RuntimeException ignored) {}
             }
             prepared = false;
             player = null;
-            App.cancelUi(slowStart);
-            spin.setVisibility(View.GONE);
-            playbackInfo.setVisibility(View.VISIBLE);
-            playbackInfo.setText(playbackError(what, extra));
-            retryButton.setVisibility(View.VISIBLE);
-            showBar();
+            releaseStream();
+            showStreamError(playbackError(what, extra));
             return true;
         });
-        video.setVideoURI(Uri.parse(url));
-        App.uiDelayed(slowStart, 20000);
-
-        if (subUrls.length > 0) selectSubtitle(preferredSubtitle());
-        hideSystemBars();
-        showBar();
+        video.setVideoURI(Uri.parse(source.url));
+        if (stream == source && subUrls.length > 0) {
+            int index = subtitleChoice == null ? preferredSubtitle() : java.util.Arrays.asList(subNames).indexOf(subtitleChoice);
+            selectSubtitle(index);
+        }
     }
 
     static String playbackError(int what, int extra) {
@@ -394,17 +428,76 @@ public class PlayerActivity extends Activity {
     }
 
     private void retryPlayback() {
-        if (prepared) savePlaybackPosition();
+        if (isFinishing() || isDestroyed()) return;
+        savePlaybackPosition();
+        boolean firstAttempt = streamRequest == 0;
+        final int request = ++streamRequest;
         prepared = false; player = null; buffering = false; completed = false;
         restoringPosition = false;
         buffered = 0;
-        spin.setVisibility(View.VISIBLE);
-        playbackInfo.setText("다시 연결 중…");
-        retryButton.setVisibility(View.GONE);
-        video.stopPlayback();
-        video.setVideoURI(Uri.parse(streamUrl));
         App.cancelUi(slowStart);
+        if (!firstAttempt) {
+            video.stopPlayback();
+            video.setVideoURI(null);
+            releaseStream();
+        }
+        Server server = store.server(playbackServer);
+        if (server == null) {
+            showStreamError("서버가 삭제되었거나 열 수 없어요");
+            return;
+        }
+        if (server.isLocal() && !ServerListActivity.hasStorageAccess(this)) {
+            showStreamError("서버 목록에서 내 휴대폰을 열고 파일 접근을 허용해 주세요");
+            return;
+        }
+        if (Server.FTP.equals(server.protocol) && store.pref("ftp_warning:" + server.id, 0) != 1) {
+            showStreamError("FTP 연결 전 보안 안내를 확인하세요");
+            Ui.confirm(this, "암호화되지 않는 FTP", "FTP는 비밀번호와 파일을 암호화하지 않아요.",
+                    "FTP로 연결", true, () -> {
+                        if (!isCurrentStream(request)) return;
+                        store.setPref("ftp_warning:" + server.id, 1);
+                        retryPlayback();
+                    });
+            return;
+        }
+        spin.setVisibility(View.VISIBLE);
+        playbackInfo.setVisibility(View.VISIBLE);
+        playbackInfo.setText(firstAttempt ? "스트림 연결 중…" : "다시 연결 중…");
+        retryButton.setVisibility(View.GONE);
         App.uiDelayed(slowStart, 20000);
+        App.io(() -> {
+            try {
+                InAppStream.Source source = InAppStream.prepare(this, server, playbackPath, () -> request != streamRequest);
+                if (source == null) return;
+                if (request != streamRequest) source.close();
+                else App.ui(() -> startPlayback(request, source));
+            } catch (IOException | RuntimeException e) {
+                String detail = e instanceof IOException ? e.getMessage() : null;
+                App.ui(() -> {
+                    if (isCurrentStream(request)) showStreamError("스트림을 연결할 수 없어요"
+                            + (detail == null ? "" : "\n" + detail));
+                });
+            }
+        });
+    }
+
+    private void showStreamError(String message) {
+        App.cancelUi(slowStart);
+        spin.setVisibility(View.GONE);
+        playbackInfo.setText(message);
+        playbackInfo.setVisibility(View.VISIBLE);
+        retryButton.setVisibility(View.VISIBLE);
+        if (!isPip()) showBar();
+    }
+
+    private void releaseStream() {
+        if (stream != null) {
+            stream.close();
+            stream = null;
+        }
+        selectSubtitle(-1);
+        subNames = subUrls = new String[0];
+        subtitleButton.setVisibility(View.GONE);
     }
 
     private void savePlaybackPosition() {
@@ -633,10 +726,19 @@ public class PlayerActivity extends Activity {
 
     private void chooseFile() {
         Ui.Sheet sh = new Ui.Sheet(this, "자막 파일", null);
-        sh.item(R.drawable.ic_close, "자막 끄기", false, () -> selectSubtitle(-1));
+        final int request = streamRequest;
+        sh.item(R.drawable.ic_close, "자막 끄기", false, () -> {
+            if (!isCurrentStream(request)) return;
+            subtitleChoice = "";
+            selectSubtitle(-1);
+        });
         for (int i = 0; i < subNames.length; i++) {
             final int idx = i;
-            sh.item(idx == subIndex ? R.drawable.ic_check : R.drawable.ic_cc, subNames[i], false, () -> selectSubtitle(idx));
+            sh.item(idx == subIndex ? R.drawable.ic_check : R.drawable.ic_cc, subNames[i], false, () -> {
+                if (!isCurrentStream(request) || idx >= subNames.length) return;
+                subtitleChoice = subNames[idx];
+                selectSubtitle(idx);
+            });
         }
         sh.show();
     }
@@ -746,6 +848,7 @@ public class PlayerActivity extends Activity {
     @Override
     protected void onStart() {
         super.onStart();
+        if (video == null) return;
         IntentFilter f = new IntentFilter(ACTION_TOGGLE);
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(pipReceiver, f, Context.RECEIVER_NOT_EXPORTED);
         else registerReceiver(pipReceiver, f);
@@ -754,9 +857,21 @@ public class PlayerActivity extends Activity {
         if (playback != null) App.uiDelayed(playbackTick, 5000);
     }
 
+    @Override protected void onPostResume() {
+        super.onPostResume();
+        if (video != null && streamRequest == 0) retryPlayback();
+    }
+
     @Override protected void onPause() {
         savePlaybackPosition();
         super.onPause();
+    }
+
+    @Override protected void onSaveInstanceState(Bundle state) {
+        savePlaybackPosition();
+        state.putInt("playbackPosition", resumePosition);
+        state.putString("subtitleChoice", subtitleChoice);
+        super.onSaveInstanceState(state);
     }
 
     @Override
@@ -776,12 +891,15 @@ public class PlayerActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        streamRequest++;
         App.cancelUi(slowStart);
         App.cancelUi(playbackTick);
         App.cancelUi(hideBar);
         App.cancelUi(subTick);
-        if (video != null) video.stopPlayback();
-        if (isFinishing()) stopService(new Intent(this, KeepAliveService.class));
+        if (video != null) {
+            video.stopPlayback();
+            releaseStream();
+        }
         super.onDestroy();
     }
 }

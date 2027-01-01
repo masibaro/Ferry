@@ -31,7 +31,7 @@ public class DropboxClient extends CloudClient {
         return path == null || path.equals("/") ? "" : path;
     }
 
-    private JSONObject rpc(String endpoint, JSONObject arg) throws IOException {
+    JSONObject rpc(String endpoint, JSONObject arg) throws IOException {
         boolean safe = endpoint.startsWith("/2/files/list_folder") || endpoint.equals("/2/files/get_metadata");
         return Http.json(request(api + endpoint, "POST", Http.bytes(arg.toString()), "application/json", safe));
     }
@@ -56,6 +56,8 @@ public class DropboxClient extends CloudClient {
         RemoteEntry e = new RemoteEntry(o.optString("name"), o.optString("path_display"), dir);
         e.size = o.optLong("size");
         e.mtime = CloudDates.millis(o.optString("server_modified"));
+        e.identity = o.optString("id");
+        e.revision = o.optString("rev");
         return e;
     }
 
@@ -81,7 +83,9 @@ public class DropboxClient extends CloudClient {
     @Override public RemoteEntry stat(String path) throws IOException {
         if (p(path).isEmpty()) return new RemoteEntry("", "/", true);
         try {
-            return entry(rpc("/2/files/get_metadata", new JSONObject().put("path", path)));
+            RemoteEntry entry = entry(rpc("/2/files/get_metadata", new JSONObject().put("path", path)));
+            entry.path = path;
+            return entry;
         } catch (Http.StatusException e) {
             if (notFound(e)) return null;
             throw e;
@@ -106,19 +110,46 @@ public class DropboxClient extends CloudClient {
         }
     }
 
-    private void remove(String path) throws IOException {
+    private void remove(String path, String revision) throws IOException {
         try {
-            rpc("/2/files/delete_v2", new JSONObject().put("path", path));
+            JSONObject arg = new JSONObject().put("path", path);
+            if (revision != null) arg.put("parent_rev", revision);
+            rpc("/2/files/delete_v2", arg);
         } catch (JSONException e) {
             throw new IOException(e);
         }
     }
 
-    @Override public void deleteFile(String path) throws IOException { remove(path); }
+    @Override public void deleteFile(String path) throws IOException {
+        RemoteEntry current = stat(path);
+        if (current == null || current.dir || current.revision.isEmpty()) {
+            throw new IOException("안전하게 삭제할 파일을 확인할 수 없어요: " + path);
+        }
+        remove(path, current.revision);
+    }
 
-    @Override public void deleteEmptyDir(String path) throws IOException { remove(path); }
+    @Override public void deleteFile(RemoteEntry expected) throws IOException {
+        RemoteEntry current = stat(expected.path);
+        if (current == null || current.dir || current.revision.isEmpty() || !sameEntry(current, expected)) {
+            throw new IOException("삭제할 파일이 변경됐어요: " + expected.path);
+        }
+        remove(expected.path, current.revision);
+    }
 
-    @Override public void delete(RemoteEntry e) throws IOException { remove(e.path); }
+    @Override public boolean supportsEmptyDirectoryDelete() { return false; }
+
+    @Override public void deleteEmptyDir(String path) throws IOException {
+        throw new IOException("Dropbox는 비어 있을 때만 폴더를 삭제하는 기능을 지원하지 않아요");
+    }
+
+    @Override public void delete(RemoteEntry e) throws IOException {
+        if (!e.dir) {
+            deleteFile(e);
+            return;
+        }
+        if (!sameEntry(stat(e.path), e)) throw new IOException("삭제할 폴더가 변경됐어요: " + e.path);
+        remove(e.identity.isEmpty() ? e.path : e.identity, null);
+    }
 
     @Override public InputStream open(String path, long offset) throws IOException {
         HttpURLConnection c = authed(content + "/2/files/download", "POST");

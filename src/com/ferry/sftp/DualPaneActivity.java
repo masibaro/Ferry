@@ -650,14 +650,6 @@ public class DualPaneActivity extends Activity {
                             task.recovery("move", source.id, sourcePaths(plan)
                                     + "\n이동 원본 임시 경로(완료 시 삭제됨): " + temporary, destination.label() + ":" + plan.destination);
                         }
-                        @Override public void refreshDestination(RemoteClient client, String target, FileOperations.Check check) throws IOException {
-                            if (Server.GDRIVE.equals(destination.protocol)) {
-                                for (String parent : Paths.chain(Paths.parent(target))) {
-                                    check.run();
-                                    client.list(parent);
-                                }
-                            }
-                        }
                     }, verify);
             if (result.skipped > 0 || result.sourceRemainders) task.warning = "건너뛴 항목과 미이동 원본은 그대로 남아요.";
             App.ui(() -> Ui.toast(app, (plan.move ? "이동" : "복사") + " 완료 · " + result.transferred

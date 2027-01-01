@@ -53,7 +53,9 @@ public class PlaybackHistoryActivity extends Activity {
         title.setAccessibilityHeading(true);
         bar.addView(title, Ui.weight(1));
         bar.addView(Ui.iconButton(this, R.drawable.ic_delete, Ui.SUB, NAMES[tab] + " 기록 지우기", v ->
-                Ui.confirm(this, NAMES[tab] + " 기록 삭제", NAMES[tab] + " 기록과 저장된 이어보기 위치를 모두 지울까요?", "삭제", true, () -> {
+                Ui.confirm(this, NAMES[tab] + " 기록 삭제", tab == 1
+                        ? "독서 기록만 지워요. 읽던 위치는 남으며 설정에서 따로 지울 수 있어요."
+                        : NAMES[tab] + " 기록과 저장된 이어보기 위치를 모두 지울까요?", "삭제", true, () -> {
                     history.clear();
                     render();
                 })));

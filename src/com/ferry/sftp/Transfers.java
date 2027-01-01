@@ -358,15 +358,65 @@ final class Transfers {
             for (Store.Rec r : Store.get(app).history()) {
                 if (!r.id.equals(id)) continue;
                 if (!recoverable(r)) return retry(id);
+                if (downloadQueued(r.destination)) return false;
                 Body body = BrowserActivity.recoverDownload(app, r);
                 if (body == null) return false;
-                Task t = new Task(new Job(app, r.title, r.server, r.name, body, null));
-                t.recoveryFrom(r);
+                Task t = new Task(new Job(app, r.title, r.server, r.name, body, null, r.kind, r.serverId, r.path, r.destination));
                 if (!enqueue(t, id)) return false;
                 RETRIES.remove(id);
                 return true;
             }
             return false;
+        }
+    }
+
+    static List<DownloadPlan> resumableDownloads(Context context) {
+        Context app = context.getApplicationContext();
+        List<DownloadPlan> plans = DownloadPlan.resumable(BrowserActivity.downloadBase(app));
+        java.util.Set<String> profiles = new java.util.HashSet<>();
+        profiles.add(com.ferry.sftp.net.Server.LOCAL_ID);
+        for (com.ferry.sftp.net.Server server : Store.get(app).servers()) profiles.add(server.id);
+        synchronized (LOCK) {
+            plans.removeIf(plan -> !profiles.contains(plan.serverId) || downloadQueued(plan.historyDestination()));
+        }
+        return plans;
+    }
+
+    static boolean retryDownload(Context context, String id) {
+        Context app = context.getApplicationContext();
+        synchronized (LOCK) {
+            try {
+                DownloadPlan plan = DownloadPlan.load(BrowserActivity.downloadBase(app), id);
+                if (!plan.hasResumableBytes() || downloadQueued(plan.historyDestination())) return false;
+                com.ferry.sftp.net.Server profile = Store.get(app).server(plan.serverId);
+                if (profile == null) return false;
+                for (Store.Rec r : Store.get(app).history()) {
+                    if (recoverable(r) && plan.serverId.equals(r.serverId) && plan.path.equals(r.path)
+                            && plan.historyDestination().equals(r.destination)) return retry(app, r.id);
+                }
+                return enqueue(new Job(app, "기기에 저장", profile.label(), plan.name,
+                        BrowserActivity.downloadRetry(app, profile, plan.id), null, "download", plan.serverId,
+                        plan.path, plan.historyDestination()));
+            } catch (IOException | IllegalArgumentException invalid) {
+                return false;
+            }
+        }
+    }
+
+    private static boolean downloadQueued(String destination) {
+        if (matchesDownload(active, destination)) return true;
+        for (Task pending : PENDING) if (matchesDownload(pending, destination)) return true;
+        return false;
+    }
+
+    private static boolean matchesDownload(Task task, String destination) {
+        return task != null && "download".equals(task.job.kind) && destination.equals(task.job.destination);
+    }
+
+    static void clearPartials(Context context) throws IOException {
+        synchronized (LOCK) {
+            if (active != null || !PENDING.isEmpty()) throw new IOException("전송이 시작됐어요. 완료 후 다시 시도하세요.");
+            DownloadPlan.clear(BrowserActivity.downloadBase(context));
         }
     }
 
@@ -478,7 +528,7 @@ final class Transfers {
             for (Task t : PENDING) finish(t, Store.Rec.FAILED, SERVICE_FAILURE);
             PENDING.clear();
             if (active != null) {
-                active.warning = "백그라운드 전송 서비스가 중단됐어요. 재개 가능한 작업은 전송 기록에서 다시 시도하세요.";
+                active.warning = "백그라운드 전송 서비스가 중단됐어요. 전송 관리에서 이어받을 다운로드를 확인하세요.";
                 active.interrupted = true;
                 signalCancel(active);
                 warn(c, active.warning);

@@ -102,14 +102,19 @@ final class App {
         return rc;
     }
 
-    static synchronized void drop(String serverId) {
-        RemoteClient rc = CLIENTS.remove(serverId);
+    static void drop(String serverId) {
+        RemoteClient rc;
+        synchronized (App.class) { rc = CLIENTS.remove(serverId); }
         if (rc != null) rc.close();
     }
 
-    static synchronized void dropAll() {
-        for (RemoteClient rc : CLIENTS.values()) rc.close();
-        CLIENTS.clear();
+    static void dropAll() {
+        List<RemoteClient> clients;
+        synchronized (App.class) {
+            clients = new ArrayList<>(CLIENTS.values());
+            CLIENTS.clear();
+        }
+        for (RemoteClient rc : clients) rc.close();
     }
 
     /** In-app copy/cut buffer shared across servers. */

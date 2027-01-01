@@ -2,8 +2,14 @@ package com.ferry.sftp;
 
 import android.content.Intent;
 import android.media.MediaPlayer;
+import android.os.Bundle;
 import android.view.View;
+import android.view.ViewGroup;
+import android.widget.TextView;
 import android.widget.VideoView;
+import com.ferry.sftp.net.LocalClient;
+import com.ferry.sftp.net.RemoteClient;
+import com.ferry.sftp.net.RemoteEntry;
 import com.ferry.sftp.net.Server;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -12,47 +18,113 @@ import org.robolectric.RobolectricTestRunner;
 import org.robolectric.RuntimeEnvironment;
 import org.robolectric.Shadows;
 import org.robolectric.annotation.Config;
+import org.robolectric.shadows.ShadowDialog;
+import org.robolectric.shadows.ShadowLooper;
 import org.robolectric.shadows.ShadowVideoView;
 import java.lang.reflect.Field;
 import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
 import static org.junit.Assert.*;
 
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk=34, manifest="AndroidManifest.xml", resourceDir="res")
 public class PlaybackHistoryTest {
-    @Test public void resumeSeeksAndCompletionClearsPosition() throws Exception {
+    @Test public void expiredAndRestoredPlaybackResolveFreshStreamsAndKeepTheResumePosition() throws Exception {
         PlaybackHistory history = new PlaybackHistory(RuntimeEnvironment.getApplication());
+        Store store = Store.get(RuntimeEnvironment.getApplication());
         history.clear();
-        history.start("one", "/movie.mp4", 42000);
+        Server profile = new Server();
+        profile.host = "fixture.invalid";
+        store.saveServer(profile);
+        cacheMediaClient(profile.id);
+        history.start(profile.id, "/movie.mp4", 42000);
         history.start("two", "/movie.mp4", 12000);
-        Intent intent = new Intent().putExtra(InAppStream.SERVER, "one").putExtra(InAppStream.PATH, "/movie.mp4")
-                .putExtra("url", "http://127.0.0.1:1/movie.mp4");
-        org.robolectric.android.controller.ActivityController<PlayerActivity> controller =
-                Robolectric.buildActivity(PlayerActivity.class, intent).setup();
-        PlayerActivity player = controller.get();
-        Field field = PlayerActivity.class.getDeclaredField("video");
+        Intent intent = new Intent().putExtra(InAppStream.SERVER, profile.id).putExtra(InAppStream.PATH, "/movie.mp4");
+        Bundle saved = new Bundle();
+        try {
+            var before = Robolectric.buildActivity(PlayerActivity.class, intent).setup();
+            InAppStream.Source renewed;
+            try {
+                var original = awaitStream(before.get(), null);
+                App.STREAMS.stop();
+                VideoView video = (VideoView) playerField(before.get(), "video");
+                Shadows.shadowOf(video).getOnErrorListener().onError(null, MediaPlayer.MEDIA_ERROR_UNKNOWN,
+                        MediaPlayer.MEDIA_ERROR_IO);
+                assertTrue(((View) playerField(before.get(), "retryButton")).performClick());
+                renewed = awaitStream(before.get(), original);
+                assertNotEquals(original.url, renewed.url);
+                before.saveInstanceState(saved);
+            } finally {
+                before.pause().stop().destroy();
+            }
+            assertFalse(App.STREAMS.hasItems());
+            App.STREAMS.stop();
+            App.drop(profile.id);
+            cacheMediaClient(profile.id);
+
+            var after = Robolectric.buildActivity(PlayerActivity.class, intent).setup(saved);
+            MediaPlayer mp = new MediaPlayer();
+            try {
+                assertNotEquals(renewed.url, awaitStream(after.get(), null).url);
+                VideoView video = (VideoView) playerField(after.get(), "video");
+                ShadowVideoView shadow = Shadows.shadowOf(video);
+                shadow.setDuration(90000);
+                org.robolectric.shadows.util.DataSource source = org.robolectric.shadows.util.DataSource.toDataSource("test.mp4");
+                org.robolectric.shadows.ShadowMediaPlayer.addMediaInfo(source,
+                        new org.robolectric.shadows.ShadowMediaPlayer.MediaInfo(90000, 0));
+                mp.setDataSource("test.mp4");
+                mp.prepare();
+                shadow.getOnPreparedListener().onPrepared(mp);
+                assertEquals(42000, video.getCurrentPosition());
+                assertEquals(profile.id, history.entries().get(0).serverId);
+                Shadows.shadowOf(mp).invokeSeekCompleteListener();
+                video.seekTo(50000);
+                after.pause();
+                assertEquals(50000, history.position(profile.id, "/movie.mp4"));
+                shadow.getOnCompletionListener().onCompletion(mp);
+                assertEquals(0, history.position(profile.id, "/movie.mp4"));
+                assertEquals(12000, history.position("two", "/movie.mp4"));
+            } finally {
+                after.stop().destroy();
+                mp.release();
+            }
+        } finally {
+            App.STREAMS.stop();
+            App.drop(profile.id);
+            store.deleteServer(profile.id);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void cacheMediaClient(String id) throws Exception {
+        Field field = App.class.getDeclaredField("CLIENTS");
         field.setAccessible(true);
-        VideoView video = (VideoView) field.get(player);
-        ShadowVideoView shadow = Shadows.shadowOf(video);
-        shadow.setDuration(90000);
-        MediaPlayer mp = new MediaPlayer();
-        org.robolectric.shadows.util.DataSource source = org.robolectric.shadows.util.DataSource.toDataSource("test.mp4");
-        org.robolectric.shadows.ShadowMediaPlayer.addMediaInfo(source,
-                new org.robolectric.shadows.ShadowMediaPlayer.MediaInfo(90000, 0));
-        mp.setDataSource("test.mp4");
-        mp.prepare();
-        shadow.getOnPreparedListener().onPrepared(mp);
-        assertEquals(42000, video.getCurrentPosition());
-        assertEquals("one", history.entries().get(0).serverId);
-        Shadows.shadowOf(mp).invokeSeekCompleteListener();
-        video.seekTo(50000);
-        controller.pause();
-        assertEquals(50000, new PlaybackHistory(player).position("one", "/movie.mp4"));
-        shadow.getOnCompletionListener().onCompletion(mp);
-        assertEquals(0, history.position("one", "/movie.mp4"));
-        assertEquals(12000, history.position("two", "/movie.mp4"));
-        assertEquals(2, history.entries().size());
-        mp.release();
+        synchronized (App.class) {
+            ((Map<String, RemoteClient>) field.get(null)).put(id, new LocalClient(".") {
+                @Override public RemoteEntry stat(String path) {
+                    return "/movie.mp4".equals(path) ? new RemoteEntry("movie.mp4", path, false) : null;
+                }
+
+                @Override public List<RemoteEntry> list(String path) { return List.of(); }
+            });
+        }
+    }
+
+    private static Object playerField(PlayerActivity player, String name) throws Exception {
+        Field field = PlayerActivity.class.getDeclaredField(name);
+        field.setAccessible(true);
+        return field.get(player);
+    }
+
+    private static InAppStream.Source awaitStream(PlayerActivity activity, InAppStream.Source previous) throws Exception {
+        for (int i = 0; i < 150; i++) {
+            ShadowLooper.idleMainLooper();
+            InAppStream.Source source = (InAppStream.Source) playerField(activity, "stream");
+            if (source != null && source != previous) return source;
+            Thread.sleep(20);
+        }
+        throw new AssertionError("The player did not resolve a fresh stream");
     }
 
     @Test public void historyScreenShowsPathAndResumeTime() {
@@ -66,6 +138,47 @@ public class PlaybackHistoryTest {
             root.findViewsWithText(views, text, View.FIND_VIEWS_WITH_TEXT);
             assertEquals(text, 1, views.size());
         }
+    }
+
+    @Test public void clearingReadingHistoryDisclosesThatTheReadingPositionStays() {
+        android.content.Context context = RuntimeEnvironment.getApplication();
+        PlaybackHistory reading = new PlaybackHistory(context, PlaybackHistory.READ);
+        reading.startReading(Server.LOCAL_ID, "/fixture.txt", 42, "text");
+        var positions = context.getSharedPreferences("ferry_reader", 0);
+        String offset = "off:" + Server.LOCAL_ID + ":/fixture.txt";
+        positions.edit().putInt(offset, 450).apply();
+        Bundle state = new Bundle();
+        state.putInt("tab", 1);
+        var controller = Robolectric.buildActivity(PlaybackHistoryActivity.class).setup(state);
+        try {
+            View remove = labelled(controller.get().getWindow().getDecorView(), "독서 기록 지우기");
+            assertNotNull(remove);
+            assertTrue(remove.performClick());
+            View dialog = ShadowDialog.getLatestDialog().getWindow().getDecorView();
+            var messages = new ArrayList<View>();
+            dialog.findViewsWithText(messages, "읽던 위치는 남으며 설정에서 따로 지울 수 있어요", View.FIND_VIEWS_WITH_TEXT);
+            assertEquals(1, messages.size());
+            View confirm = labelled(dialog, "삭제");
+            assertNotNull(confirm);
+            assertTrue(confirm.performClick());
+            assertTrue(reading.entries().isEmpty());
+            assertEquals(450, positions.getInt(offset, 0));
+        } finally {
+            controller.pause().stop().destroy();
+        }
+    }
+
+    private static View labelled(View view, String label) {
+        if (label.contentEquals(view.getContentDescription() == null ? "" : view.getContentDescription())
+                || view instanceof TextView && label.contentEquals(((TextView) view).getText())) return view;
+        if (view instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) view;
+            for (int i = 0; i < group.getChildCount(); i++) {
+                View found = labelled(group.getChildAt(i), label);
+                if (found != null) return found;
+            }
+        }
+        return null;
     }
 
     @Test public void readerOverrideAndMangaHalfSurviveProgressUpdates() {

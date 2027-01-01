@@ -5,7 +5,6 @@ import com.ferry.sftp.net.RemoteClient;
 import com.ferry.sftp.net.RemoteEntry;
 
 import java.io.IOException;
-import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
@@ -13,7 +12,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.UUID;
+import java.util.function.Consumer;
 
 /** An immutable preview binds consent to the selected sources and observed destination conflicts. */
 final class DualPaneTransfer {
@@ -41,7 +40,6 @@ final class DualPaneTransfer {
         void writing(String path);
         void published(String path);
         default void sourceStaged(String original, String temporary) throws IOException {}
-        default void refreshDestination(RemoteClient client, String target, FileOperations.Check check) throws IOException {}
     }
 
     static final class Result {
@@ -55,6 +53,8 @@ final class DualPaneTransfer {
         copy.size = e.size;
         copy.mtime = e.mtime;
         copy.perms = e.perms;
+        copy.identity = e.identity;
+        copy.revision = e.revision;
         return copy;
     }
 
@@ -124,8 +124,7 @@ final class DualPaneTransfer {
                 if (approved != null && !FileOperations.same(current, approved)) throw new IOException("합칠 대상이 변경됐어요: " + target);
                 FileOperations.merge(src, entry, dst, target, plan.move, plan.sameServer, policy, check, progress,
                         path -> events.published(fullPath(plan.destination, path)), verifyContent,
-                        (source, moved, destination, publishedTarget, checkpoint) ->
-                                finishMove(source, moved, destination, publishedTarget, checkpoint, events));
+                        events::sourceStaged);
                 if (plan.move && src.stat(entry.path) != null) result.sourceRemainders = true;
                 result.transferred++;
                 continue;
@@ -138,114 +137,23 @@ final class DualPaneTransfer {
             List<String> files = rename ? FileOperations.collectFiles(src, entry, resolved, check) : new ArrayList<>();
             check.run();
             if (!FileOperations.same(src.stat(entry.path), entry)) throw new IOException("원본이 변경됐어요: " + entry.path);
-            RemoteClient reader = rename ? src : FileOperations.checkedSource(src, entry, check);
-            RemoteClient.pasteEntry(reader, entry, dst, resolved, rename, replace, progress,
-                    path -> {
-                        String full = fullPath(plan.destination, path);
-                        events.writing(full);
-                        files.add(full);
-                    }, () -> {
-                        for (String file : files) events.published(file);
-                    }, verifyContent);
-            result.transferred++;
+            Consumer<String> writing = path -> {
+                String full = fullPath(plan.destination, path);
+                events.writing(full);
+                files.add(full);
+            };
+            Runnable published = () -> files.forEach(events::published);
             if (plan.move && !rename) {
-                finishMove(src, entry, dst, resolved, check, events);
+                VerifiedMove.copyAndRemove(src, entry, dst, resolved, Paths.child(plan.destination, entry.name), replace,
+                        check, progress, writing, published, events::sourceStaged);
+                if (src.stat(entry.path) != null) result.sourceRemainders = true;
+            } else {
+                RemoteClient reader = rename ? src : FileOperations.checkedSource(src, entry, check);
+                RemoteClient.pasteEntry(reader, entry, dst, resolved, rename, replace, progress, writing, published, verifyContent);
             }
+            result.transferred++;
         }
         return result;
-    }
-
-    private static void finishMove(RemoteClient source, RemoteEntry entry, RemoteClient destination, String target,
-                                   FileOperations.Check check, Events events) throws IOException {
-        check.run();
-        if (!RemoteClient.sameEntry(source.stat(entry.path), entry)) {
-            throw new IOException("복사본은 저장됐지만 원본이 변경되어 지우지 않았어요: " + entry.path);
-        }
-        RemoteEntry published = destination.stat(target);
-        if (published == null) throw new IOException("복사본을 확인할 수 없어 원본을 유지했어요: " + target);
-        String temporary = FileOperations.unique(source, Paths.parent(entry.path), "Ferry-move-" + UUID.randomUUID());
-        events.sourceStaged(entry.path, temporary);
-        check.run();
-        try {
-            source.rename(entry.path, temporary);
-            check.run();
-            events.refreshDestination(destination, target, check);
-            // Profile aliases can refer to the same object. Never delete when staging hid the destination.
-            if (!RemoteClient.sameEntry(destination.stat(target), published)) {
-                throw new IOException("대상이 원본과 겹치거나 변경되어 원본 삭제를 중단했어요");
-            }
-            RemoteEntry staged = source.stat(temporary);
-            if (staged == null || staged.dir != entry.dir || staged.link != entry.link
-                    || !staged.dir && staged.size != entry.size) throw new IOException("임시 이동 원본이 변경됐어요");
-            Map<String, RemoteEntry> verified = new LinkedHashMap<>();
-            compareTree(source, staged, destination, target, check, verified, 0);
-            check.run();
-            FileOperations.delete(source, staged, check, path -> {}, removing -> {
-                RemoteEntry expected = verified.get(removing.path);
-                if (!RemoteClient.sameEntry(source.stat(removing.path), expected)) {
-                    throw new IOException("이동 검증 뒤 원본이 변경되어 삭제를 중단했어요: " + removing.path);
-                }
-            });
-        } catch (IOException | RuntimeException error) {
-            try {
-                if (source.stat(temporary) != null) {
-                    if (source.exists(entry.path)) throw new IOException("원래 경로에 새 항목이 있어 복원할 수 없어요");
-                    source.rename(temporary, entry.path);
-                }
-            } catch (IOException | RuntimeException recovery) {
-                error.addSuppressed(recovery);
-                throw new IOException("복사본은 저장됐어요. 원본의 임시 복구 경로를 확인하세요: " + temporary, error);
-            }
-            throw error;
-        }
-    }
-
-    private static void compareTree(RemoteClient source, RemoteEntry entry, RemoteClient destination, String target,
-                                    FileOperations.Check check, Map<String, RemoteEntry> verified, int depth) throws IOException {
-        check.run();
-        if (depth > 64 || verified.size() >= 100_000 || verified.put(entry.path, snapshot(entry)) != null) {
-            throw new IOException("이동 원본이 너무 깊거나 반복돼요");
-        }
-        RemoteEntry copy = destination.stat(target);
-        if (copy == null || copy.dir != entry.dir || copy.link || entry.link
-                || !entry.dir && copy.size != entry.size) throw new IOException("저장본과 원본이 달라 삭제하지 않았어요: " + entry.path);
-        if (entry.dir) {
-            List<RemoteEntry> children = source.list(entry.path), copies = destination.list(target);
-            Set<String> names = new HashSet<>();
-            for (RemoteEntry child : copies) names.add(child.name);
-            if (children.size() != names.size()) throw new IOException("이동 중 폴더 내용이 변경됐어요: " + entry.path);
-            for (RemoteEntry child : children) {
-                if (!names.remove(child.name) || !child.path.equals(Paths.child(entry.path, child.name))) {
-                    throw new IOException("이동 중 폴더 내용이 변경됐어요: " + entry.path);
-                }
-                compareTree(source, child, destination, Paths.child(target, child.name), check, verified, depth + 1);
-            }
-        } else {
-            try (InputStream original = source.open(entry.path, 0); InputStream saved = destination.open(target, 0)) {
-                byte[] first = new byte[64 * 1024], second = new byte[first.length];
-                while (true) {
-                    check.run();
-                    int count = original.read(first);
-                    if (count < 0) {
-                        if (saved.read() != -1) throw new IOException("이동 검증 크기가 달라요");
-                        break;
-                    }
-                    int offset = 0;
-                    while (offset < count) {
-                        check.run();
-                        int n = saved.read(second, offset, count - offset);
-                        if (n < 0) throw new IOException("이동 검증 크기가 달라요");
-                        offset += n;
-                    }
-                    for (int i = 0; i < count; i++) if (first[i] != second[i]) {
-                        throw new IOException("저장본과 원본의 내용이 달라 삭제하지 않았어요: " + entry.path);
-                    }
-                }
-            }
-        }
-        if (!RemoteClient.sameEntry(source.stat(entry.path), entry) || !RemoteClient.sameEntry(destination.stat(target), copy)) {
-            throw new IOException("이동 검증 중 파일이나 폴더가 변경됐어요");
-        }
     }
 
     private static boolean inside(String path, String root) {

@@ -114,6 +114,89 @@ public class CopyIntegrityTest {
         assertEquals(1, client.list(root.toString()).size());
     }
 
+    @Test public void destinationGuardRunsAgainAfterBackupAndPreventsPublication() throws Exception {
+        Path root = temporary.newFolder().toPath();
+        Path target = Files.write(root.resolve("target"), new byte[]{9});
+        AtomicBoolean backedUp = new AtomicBoolean();
+        LocalClient client = new LocalClient(root.toString()) {
+            @Override public void rename(String from, String to) throws IOException {
+                super.rename(from, to);
+                if (target.toString().equals(from)) backedUp.set(true);
+            }
+        };
+        IOException failure = assertThrows(IOException.class, () -> RemoteClient.uploadEntry(
+                new ByteArrayInputStream(new byte[]{1}), client, target.toString(), client.stat(target.toString()),
+                bytes -> true, name -> assertFalse(backedUp.get()), name -> {
+                    assertTrue(backedUp.get());
+                    throw new IOException("directory changed");
+                }, false));
+        assertEquals("directory changed", failure.getMessage());
+        assertArrayEquals(new byte[]{9}, Files.readAllBytes(target));
+        assertEquals(1, client.list(root.toString()).size());
+    }
+
+    @Test public void temporaryDirectoryWithALateChildIsNotRecursiveCleanupOnCloud() throws Exception {
+        Path root = temporary.newFolder().toPath();
+        LocalClient client = new LocalClient(root.toString()) {
+            @Override public boolean supportsEmptyDirectoryDelete() { return false; }
+            @Override public void delete(RemoteEntry entry) { fail("No recursive cleanup on this backend"); }
+            @Override public void deleteEmptyDir(String path) { fail("No empty-only folder operation"); }
+        };
+        String retained = RemoteClient.withTemporaryDirectory(client, root.toString(),
+                path -> Files.write(Path.of(path, "late"), new byte[]{8}));
+        assertNotNull(retained);
+        assertArrayEquals(new byte[]{8}, Files.readAllBytes(Path.of(retained, "late")));
+    }
+
+    @Test public void lostBackupRenameReplyRestoresOriginalAndRemovesStagingFile() throws Exception {
+        Path root = temporary.newFolder().toPath();
+        Path target = Files.write(root.resolve("target"), new byte[]{9});
+        LocalClient client = new LocalClient(root.toString()) {
+            @Override public void rename(String from, String to) throws IOException {
+                super.rename(from, to);
+                if (target.toString().equals(from)) throw new IOException("reply lost");
+            }
+        };
+        assertThrows(IOException.class, () -> RemoteClient.uploadEntry(new ByteArrayInputStream(new byte[]{1}),
+                client, target.toString(), client.stat(target.toString()), bytes -> true));
+        assertArrayEquals(new byte[]{9}, Files.readAllBytes(target));
+        assertEquals(1, client.list(root.toString()).size());
+    }
+
+    @Test public void unknownPublicationOutcomeKeepsTheBackupAndReportsItsPath() throws Exception {
+        Path root = temporary.newFolder().toPath();
+        Path target = Files.write(root.resolve("target"), new byte[]{9});
+        LocalClient client = new LocalClient(root.toString()) {
+            @Override public void rename(String from, String to) throws IOException {
+                super.rename(from, to);
+                if (target.toString().equals(to)) throw new IOException("reply lost");
+            }
+        };
+        IOException error = assertThrows(IOException.class, () -> RemoteClient.uploadEntry(new ByteArrayInputStream(new byte[]{1}),
+                client, target.toString(), client.stat(target.toString()), bytes -> true));
+        RemoteEntry backup = client.list(root.toString()).stream().filter(entry -> !entry.path.equals(target.toString())).findFirst().get();
+        assertTrue(error.getMessage().contains(backup.path));
+        assertArrayEquals(new byte[]{9}, Files.readAllBytes(Path.of(backup.path)));
+        assertArrayEquals(new byte[]{1}, Files.readAllBytes(target));
+    }
+
+    @Test public void aNewTargetAfterBackupIsNotPassedToAnOverwritingRename() throws Exception {
+        Path root = temporary.newFolder().toPath();
+        Path target = Files.write(root.resolve("target"), new byte[]{9});
+        LocalClient client = new LocalClient(root.toString()) {
+            @Override public void rename(String from, String to) throws IOException {
+                if (target.toString().equals(to)) throw new AssertionError("Would overwrite the new target");
+                super.rename(from, to);
+                if (target.toString().equals(from)) Files.write(target, new byte[]{8});
+            }
+        };
+        assertThrows(IOException.class, () -> RemoteClient.uploadEntry(new ByteArrayInputStream(new byte[]{1}),
+                client, target.toString(), client.stat(target.toString()), bytes -> true));
+        assertArrayEquals(new byte[]{8}, Files.readAllBytes(target));
+        RemoteEntry backup = client.list(root.toString()).stream().filter(entry -> !entry.path.equals(target.toString())).findFirst().get();
+        assertArrayEquals(new byte[]{9}, Files.readAllBytes(Path.of(backup.path)));
+    }
+
     @Test public void recursiveDeletionChecksCancellationBetweenEntries() throws Exception {
         Path root = temporary.newFolder().toPath();
         Path folder = Files.createDirectory(root.resolve("folder"));

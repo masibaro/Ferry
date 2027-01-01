@@ -4,7 +4,9 @@ import android.app.Activity;
 import android.content.Intent;
 import android.net.Uri;
 import android.os.Bundle;
+import android.text.Editable;
 import android.text.InputType;
+import android.text.TextWatcher;
 import android.text.method.PasswordTransformationMethod;
 import android.view.Gravity;
 import android.view.View;
@@ -84,6 +86,7 @@ public class ServerEditActivity extends Activity {
     }
 
     private void build() {
+        boolean cloudProfile = server.isCloud();
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
 
@@ -117,7 +120,7 @@ public class ServerEditActivity extends Activity {
         protoTabs = segmented(f, new String[]{"SFTP", "FTP", "FTPS", "Dropbox", "Drive"}, indexOf(protocol), i -> {
             String previous = protocol;
             protocol = PROTOCOLS[i];
-            if (!previous.equals(protocol)) refreshToken = "";
+            if (!previous.equals(protocol)) invalidateAccount(true);
             if (!Server.SFTP.equals(protocol)) useKey = false;
             String cur = port.getText().toString().trim();
             if (cur.isEmpty() || cur.equals(String.valueOf(lastDefaultPort))) {
@@ -134,10 +137,10 @@ public class ServerEditActivity extends Activity {
         LinearLayout hp = new LinearLayout(this);
         host = Ui.field(this, "example.com 또는 192.168.0.10",
                 InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
-        host.setText(server.host);
+        host.setText(cloudProfile ? "" : server.host);
         host.setTypeface(android.graphics.Typeface.MONOSPACE);
         port = Ui.field(this, "22", InputType.TYPE_CLASS_NUMBER);
-        port.setText(String.valueOf(server.port));
+        port.setText(String.valueOf(cloudProfile ? lastDefaultPort : server.port));
         port.setTypeface(android.graphics.Typeface.MONOSPACE);
         hp.addView(host, Ui.weight(1));
         LinearLayout.LayoutParams pp = Ui.lp(Ui.dp(92), -2);
@@ -148,7 +151,7 @@ public class ServerEditActivity extends Activity {
         label(sshBox, "사용자 이름");
         user = Ui.field(this, "username", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
                 | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
-        user.setText(server.user);
+        user.setText(cloudProfile ? "" : server.user);
         sshBox.addView(user, Ui.lp(-1, -2));
 
         label(sshBox, "인증 방식");
@@ -160,7 +163,7 @@ public class ServerEditActivity extends Activity {
         passwordBox = new LinearLayout(this);
         passwordBox.setOrientation(LinearLayout.VERTICAL);
         label(passwordBox, "비밀번호");
-        password = passwordField("********", server.password);
+        password = passwordField("********", cloudProfile ? "" : server.password);
         passwordBox.addView(password, Ui.lp(-1, -2));
         sshBox.addView(passwordBox, Ui.lp(-1, -2));
 
@@ -176,7 +179,7 @@ public class ServerEditActivity extends Activity {
         key.setMinLines(4);
         key.setMaxLines(8);
         key.setGravity(Gravity.TOP);
-        key.setText(server.keyText);
+        key.setText(cloudProfile ? "" : server.keyText);
         keyBox.addView(key, Ui.lp(-1, -2));
         TextView pick = Ui.button(this, "키 파일 불러오기", false, v -> {
             Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*");
@@ -187,7 +190,7 @@ public class ServerEditActivity extends Activity {
         pk.topMargin = Ui.dp(10);
         keyBox.addView(pick, pk);
         label(keyBox, "암호문구 (키에 설정한 경우)");
-        passphrase = passwordField("선택", server.passphrase);
+        passphrase = passwordField("선택", cloudProfile ? "" : server.passphrase);
         keyBox.addView(passphrase, Ui.lp(-1, -2));
         sshBox.addView(keyBox, Ui.lp(-1, -2));
 
@@ -196,15 +199,18 @@ public class ServerEditActivity extends Activity {
         idLabel = label(cloudBox, "앱 키");
         clientId = Ui.field(this, "", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         clientId.setTypeface(android.graphics.Typeface.MONOSPACE);
-        clientId.setText(server.isCloud() ? server.host : "");
+        clientId.setText(cloudProfile ? server.host : "");
         cloudBox.addView(clientId, Ui.lp(-1, -2));
         secretLabel = label(cloudBox, "클라이언트 보안 비밀");
-        clientSecret = passwordField("GOCSPX-…", server.isCloud() ? server.passphrase : "");
+        clientSecret = passwordField("GOCSPX-…", Server.GDRIVE.equals(server.protocol) ? server.passphrase : "");
         cloudBox.addView(clientSecret, Ui.lp(-1, -2));
         roleBox = new LinearLayout(this);
         roleBox.setOrientation(LinearLayout.VERTICAL);
         label(roleBox, "Dropbox 계정 종류");
-        segmented(roleBox, new String[]{"개인 계정", "업무용 계정"}, 0, i -> dropboxRole = i);
+        segmented(roleBox, new String[]{"개인 계정", "업무용 계정"}, 0, i -> {
+            if (dropboxRole != i) invalidateAccount(false);
+            dropboxRole = i;
+        });
         cloudBox.addView(roleBox, Ui.lp(-1, -2));
         connectButton = Ui.button(this, "", true, v -> connectAccount());
         LinearLayout.LayoutParams cb = Ui.lp(-1, -2);
@@ -270,6 +276,8 @@ public class ServerEditActivity extends Activity {
         root.addView(sv, Ui.lp(-1, 0));
         ((LinearLayout.LayoutParams) sv.getLayoutParams()).weight = 1;
         setContentView(AdaptiveLayout.centered(root, 720));
+        watchAccountField(clientId);
+        watchAccountField(clientSecret);
         refreshAuth();
     }
 
@@ -475,21 +483,25 @@ public class ServerEditActivity extends Activity {
 
     private void connectAccount() {
         final Server s = collect();
+        if (!s.isCloud()) return;
         if (s.host.isEmpty() || (Server.GDRIVE.equals(s.protocol) && s.passphrase.isEmpty())) {
             Ui.toast(this, validate(s));
             return;
         }
-        if (pending != null) pending.cancel();
+        cancelAccountConnection();
         final OAuth.Session session = OAuth.begin(s.protocol, s.host, s.passphrase, dropboxRole == 1 ? "work" : "personal");
         pending = session;
         status.setTextColor(Ui.SUB);
         status.setText("브라우저에서 로그인한 뒤 이 앱으로 돌아오세요…");
         App.io(() -> {
             try {
+                if (session.isCancelled()) return;
                 App.ui(() -> {
+                    if (!isCurrentAccountConnection(session)) return;
                     try {
                         startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(session.url)));
                     } catch (RuntimeException e) {
+                        cancelAccountConnection();
                         status.setTextColor(Ui.DANGER);
                         status.setText("브라우저를 열 수 없어요");
                     }
@@ -499,6 +511,7 @@ public class ServerEditActivity extends Activity {
                 for (int i = 0; i < 100 && !resumed && !session.isCancelled(); i++) Thread.sleep(200);
                 String token = null;
                 for (int attempt = 0; token == null; attempt++) {
+                    if (session.isCancelled()) return;
                     try {
                         token = OAuth.exchange(session, code);
                     } catch (java.net.UnknownHostException | java.net.ConnectException | java.net.SocketTimeoutException e) {
@@ -507,22 +520,65 @@ public class ServerEditActivity extends Activity {
                     }
                 }
                 final String refresh = token;
-                App.ui(() -> {
-                    if (pending != session) return;
-                    refreshToken = refresh;
-                    status.setTextColor(Ui.ACCENT);
-                    status.setText("계정이 연결됐어요. 저장을 눌러 주세요");
-                    refreshAuth();
-                });
+                App.ui(() -> acceptAccountConnection(session, refresh));
             } catch (Exception e) {
                 if (session.isCancelled()) return;
                 App.ui(() -> {
-                    if (pending != session) return;
+                    if (!isCurrentAccountConnection(session)) return;
+                    cancelAccountConnection();
                     status.setTextColor(Ui.DANGER);
                     status.setText(e.getMessage() == null ? "로그인하지 못했어요" : e.getMessage());
                 });
             }
         });
+    }
+
+    private void watchAccountField(EditText field) {
+        field.addTextChangedListener(new TextWatcher() {
+            private String previous;
+
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {
+                previous = s.toString().trim();
+            }
+
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
+
+            @Override public void afterTextChanged(Editable s) {
+                boolean changed = !s.toString().trim().equals(previous);
+                previous = null;
+                if (changed) invalidateAccount(true);
+            }
+        });
+    }
+
+    private void invalidateAccount(boolean forgetToken) {
+        boolean hadAccount = pending != null || forgetToken && !refreshToken.isEmpty();
+        cancelAccountConnection();
+        if (forgetToken) refreshToken = "";
+        if (hadAccount) {
+            status.setTextColor(Ui.SUB);
+            status.setText("계정 설정이 바뀌었어요. 연결이 필요하면 ‘계정 연결’을 눌러 주세요");
+        }
+        connectButton.setText(refreshToken.isEmpty() ? "계정 연결" : "연결됨 · 다시 연결");
+    }
+
+    private void cancelAccountConnection() {
+        OAuth.Session session = pending;
+        pending = null;
+        if (session != null) session.cancel();
+    }
+
+    private boolean isCurrentAccountConnection(OAuth.Session session) {
+        return pending == session && !session.isCancelled() && !isFinishing() && !isDestroyed();
+    }
+
+    private void acceptAccountConnection(OAuth.Session session, String token) {
+        if (!isCurrentAccountConnection(session)) return;
+        pending = null;
+        refreshToken = token;
+        status.setTextColor(Ui.ACCENT);
+        status.setText("계정이 연결됐어요. 저장을 눌러 주세요");
+        refreshAuth();
     }
 
     private void testConnection(Server s) {
@@ -563,7 +619,7 @@ public class ServerEditActivity extends Activity {
 
     @Override
     protected void onDestroy() {
-        if (pending != null) pending.cancel();
+        cancelAccountConnection();
         super.onDestroy();
     }
 

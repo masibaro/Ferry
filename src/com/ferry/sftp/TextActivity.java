@@ -37,6 +37,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -46,6 +47,7 @@ public class TextActivity extends Activity {
     private static final long LIMIT = 30L << 20;
     private static final int CHUNK = 2500;
     private static final int MAX_PAGE_HISTORY = 2048;
+    private static final int MAX_PAGE_LAYOUT = 16 * 1024;
     private static final int[][] THEMES = Ui.READER_THEMES;
     private Server server;
     private String path, name;
@@ -67,6 +69,7 @@ public class TextActivity extends Activity {
     private int pageStart, pageEnd, pagePadding;
     private final ArrayDeque<Integer> previousPages = new ArrayDeque<>();
     private final ArrayDeque<Integer> nextPages = new ArrayDeque<>();
+    private final LinkedHashMap<Integer, Integer> pageStarts = new LinkedHashMap<>(16, .75f, true);
     private float pageTextSize;
     private boolean compactPage;
     private LinearLayout topBar;
@@ -371,11 +374,12 @@ public class TextActivity extends Activity {
         }));
         enableReaderSelection(pageView);
         pageView.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
-            if (paged && full != null && (r - l != or - ol || b - t != ob - ot)) {
+            if (r - l != or - ol || b - t != ob - ot) {
+                clearPageLayout();
+                if (!paged || full == null) return;
                 int token = navigation;
                 pageView.post(() -> {
                     if (!closed && paged && token == navigation) {
-                        clearPageHistory();
                         showPage(currentOffset());
                     }
                 });
@@ -552,6 +556,7 @@ public class TextActivity extends Activity {
                     document = saved;
                     full = draft;
                     starts = splitOffsets(draft);
+                    clearPageLayout();
                     matchStart = -1;
                     ((BaseAdapter) list.getAdapter()).notifyDataSetChanged();
                     saving = false;
@@ -774,7 +779,7 @@ public class TextActivity extends Activity {
         compactPage = false;
         int height = pageView.getHeight();
         pagePadding = Math.min(Ui.dp(fmt.get(ReaderFormat.TOP)), Math.max(0, (height - 1) / 2));
-        String sample = full.substring(start, Math.min(full.length(), start + 256));
+        String sample = full.substring(start, characterBoundary(Math.min(full.length(), start + 256)));
         int firstLine = measure(sample).getLineBottom(0);
         if (firstLine <= height) {
             pagePadding = Math.min(pagePadding, (height - firstLine) / 2);
@@ -788,32 +793,49 @@ public class TextActivity extends Activity {
     }
 
     // End of the page that begins at start: only whole lines that fit are included.
-    private int pageEnd(int start, int height) {
-        int len = full.length();
-        int window = 4000;
-        while (true) {
-            int end = Math.min(len, start + window);
+    private int pageEnd(int start, int limit, int height) {
+        for (int window = 4096; ; window *= 2) {
+            int end = characterBoundary(Math.min(limit, start + window));
             Layout l = measure(full.substring(start, end));
             int lines = l.getLineCount(), fit = 0;
             while (fit < lines && l.getLineBottom(fit) <= height) fit++;
-            if (fit < lines || end == len) return start + l.getLineEnd(Math.max(1, fit) - 1);
-            window *= 2;
+            if (fit < lines || end == limit || window >= MAX_PAGE_LAYOUT) {
+                return characterBoundary(start + l.getLineEnd(Math.max(1, fit) - 1));
+            }
         }
     }
 
-    // Start of the page that ends exactly at end.
-    private int pageStartBefore(int end, int height) {
-        int back = 6000;
-        while (true) {
-            int from = Math.max(0, end - back);
-            if (from > 0) from = full.lastIndexOf('\n', from - 1) + 1;
-            Layout l = measure(full.substring(from, end));
-            int last = l.getLineCount() - 1, i = last;
-            if (last > 0 && l.getLineStart(last) == end - from) i = --last;
-            while (i > 0 && l.getLineBottom(last) - l.getLineTop(i - 1) <= height) i--;
-            if (i > 0 || from == 0) return from + l.getLineStart(i);
-            back *= 2;
+    private int characterBoundary(int index) {
+        return index > 0 && index < full.length() && Character.isLowSurrogate(full.charAt(index))
+                && Character.isHighSurrogate(full.charAt(index - 1)) ? index - 1 : index;
+    }
+
+    private int pageStartBefore(int end) {
+        Integer known = pageStarts.get(end);
+        if (known != null) return known;
+
+        int from = Math.max(0, end - MAX_PAGE_LAYOUT);
+        if (from > 0) {
+            if (characterBoundary(from) != from) from++;
+            // Prefer a real line break near the start, without scanning the entire paragraph.
+            for (int i = from, stop = Math.min(end - 1, from + 1024); i < stop; i++) {
+                if (full.charAt(i) == '\n') { from = i + 1; break; }
+            }
         }
+        fitPage(characterBoundary(Math.max(from, end - 256)));
+        Layout l = measure(full.substring(from, end));
+        int last = l.getLineCount() - 1;
+        if (last > 0 && l.getLineStart(last) == end - from) last--;
+        int first = last, height = availableHeight();
+        while (first > 0 && l.getLineBottom(last) - l.getLineTop(first - 1) <= height) first--;
+        int start = characterBoundary(from + l.getLineStart(first));
+        int lastStart = characterBoundary(from + l.getLineStart(last));
+        // Wrapping the suffix alone can differ. Fall back to a smaller slice that still ends at the anchor.
+        for (int candidate : new int[]{start, lastStart}) {
+            fitPage(candidate);
+            if (pageEnd(candidate, end, availableHeight()) == end) return candidate;
+        }
+        return end - Character.charCount(full.codePointBefore(end));
     }
 
     private void showPage(int start) {
@@ -823,14 +845,15 @@ public class TextActivity extends Activity {
     private void showPage(int start, int endBoundary) {
         if (full == null || pageView.getHeight() <= 0 || pageView.getWidth() <= 0) return;
         int len = full.length();
-        start = Math.max(0, Math.min(start, len));
-        fitPage(start == len ? Math.max(0, len - 2) : start);
-        if (start == len && len > 0) start = pageStartBefore(len, availableHeight());
-        if (start > 0 && start < len && Character.isLowSurrogate(full.charAt(start))
-                && Character.isHighSurrogate(full.charAt(start - 1))) start--;
-        int end = pageEnd(start, availableHeight());
-        if (endBoundary > start) end = Math.min(end, endBoundary);
+        start = characterBoundary(Math.max(0, Math.min(start, len)));
+        if (start == len && len > 0) start = pageStartBefore(len);
+        fitPage(start);
+        int end = pageEnd(start, endBoundary > start ? endBoundary : len, availableHeight());
         if (end <= start && start < len) end = start + Character.charCount(full.codePointAt(start));
+        if (end > start) {
+            pageStarts.merge(end, start, Math::min);
+            if (pageStarts.size() > MAX_PAGE_HISTORY) pageStarts.remove(pageStarts.keySet().iterator().next());
+        }
         pageStart = start;
         pageEnd = end;
         restore = -1;
@@ -864,7 +887,7 @@ public class TextActivity extends Activity {
             } else Ui.toast(this, "마지막 페이지예요");
         } else if (pageStart > 0) {
             int current = pageStart;
-            int previous = previousPages.isEmpty() ? pageStartBefore(current, availableHeight()) : previousPages.pop();
+            int previous = previousPages.isEmpty() ? pageStartBefore(current) : previousPages.pop();
             rememberPage(nextPages, current);
             showPage(previous, current);
         } else {
@@ -878,9 +901,13 @@ public class TextActivity extends Activity {
     }
 
     private void clearPageHistory() {
-        // Backward layout can wrap differently from the original forward layout.
         previousPages.clear();
         nextPages.clear();
+    }
+
+    private void clearPageLayout() {
+        clearPageHistory();
+        pageStarts.clear();
     }
 
     private int currentOffset() {
@@ -891,10 +918,10 @@ public class TextActivity extends Activity {
     private void applyFormat() {
         size = fmt.get(ReaderFormat.SIZE);
         prefs.edit().putFloat("text_size", size).apply();
+        clearPageLayout();
         if (full == null) return;
         int offset = currentOffset();
         if (paged) {
-            clearPageHistory();
             showPage(offset);
         } else {
             ((BaseAdapter) list.getAdapter()).notifyDataSetChanged();
