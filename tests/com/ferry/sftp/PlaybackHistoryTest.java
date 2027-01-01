@@ -37,6 +37,14 @@ import static org.junit.Assert.*;
 @Config(sdk=34, manifest="AndroidManifest.xml", resourceDir="res")
 public class PlaybackHistoryTest {
     @Test public void videoIsConfiguredWhileSubtitleDirectoryIsStillLoading() throws Exception {
+        checkFolderSubtitles(true);
+    }
+
+    @Test public void differentlyNamedSubtitlesAreSelectableWithoutBeingAutoSelected() throws Exception {
+        checkFolderSubtitles(false);
+    }
+
+    private void checkFolderSubtitles(boolean hasMatch) throws Exception {
         Store store = Store.get(RuntimeEnvironment.getApplication());
         Server profile = new Server();
         profile.host = "fixture.invalid";
@@ -57,17 +65,32 @@ public class PlaybackHistoryTest {
                     Thread.currentThread().interrupt();
                     throw new IOException(error);
                 }
-                RemoteEntry subtitle = new RemoteEntry("movie.ko.srt", "/movie.ko.srt", false);
-                subtitle.size = caption.length;
-                return List.of(subtitle);
+                assertEquals("/videos", path);
+                List<RemoteEntry> entries = new ArrayList<>();
+                for (int i = 0; i < 32; i++) {
+                    entries.add(new RemoteEntry("episode-" + i + ".kor.srt", "/videos/episode-" + i + ".kor.srt", false));
+                }
+                RemoteEntry manual = new RemoteEntry("extra-captions.SRT", "/videos/extra-captions.SRT", false);
+                manual.size = caption.length;
+                entries.add(manual);
+                entries.add(new RemoteEntry("directory.srt", "/videos/directory.srt", true));
+                entries.add(new RemoteEntry("notes.txt", "/videos/notes.txt", false));
+                if (hasMatch) {
+                    RemoteEntry subtitle = new RemoteEntry("movie.en.srt", "/videos/movie.en.srt", false);
+                    subtitle.size = caption.length;
+                    entries.add(subtitle);
+                }
+                return entries;
             }
 
             @Override public InputStream open(String path, long offset) throws IOException {
-                if (!"/movie.ko.srt".equals(path) || offset != 0) throw new IOException("Unexpected fixture read");
+                if (offset != 0 || !List.of("/videos/movie.en.srt", "/videos/extra-captions.SRT").contains(path)) {
+                    throw new IOException("Unexpected fixture read: " + path);
+                }
                 return new ByteArrayInputStream(caption);
             }
         });
-        Intent intent = new Intent().putExtra(InAppStream.SERVER, profile.id).putExtra(InAppStream.PATH, "/movie.mp4");
+        Intent intent = new Intent().putExtra(InAppStream.SERVER, profile.id).putExtra(InAppStream.PATH, "/videos/movie.mp4");
         boolean streamsLeaked;
         try (var controller = Robolectric.buildActivity(PlayerActivity.class, intent).setup()) {
             PlayerActivity activity = controller.get();
@@ -83,8 +106,16 @@ public class PlaybackHistoryTest {
                 if (subtitles.getVisibility() != View.VISIBLE) Thread.sleep(20);
             }
             assertEquals(View.VISIBLE, subtitles.getVisibility());
-            assertArrayEquals(new String[]{"movie.ko.srt"}, (String[]) playerField(activity, "subNames"));
-            assertEquals(0, playerField(activity, "subIndex"));
+            String[] names = (String[]) playerField(activity, "subNames");
+            assertEquals(hasMatch ? 34 : 33, names.length);
+            assertEquals(hasMatch ? 0 : -1, playerField(activity, "subIndex"));
+            if (hasMatch) assertEquals("movie.en.srt", names[0]);
+            assertTrue(subtitles.performClick());
+            assertTrue(subtitleDialogLabel(hasMatch ? "movie.en.srt" : "자막 끔").performClick());
+            View manual = subtitleDialogLabel("extra-captions.SRT");
+            assertTrue(((View) manual.getParent()).performClick());
+            assertEquals("extra-captions.SRT", playerField(activity, "subtitleChoice"));
+            assertEquals("extra-captions.SRT", names[(int) playerField(activity, "subIndex")]);
         } finally {
             release.countDown();
             streamsLeaked = App.STREAMS.hasItems();
@@ -93,6 +124,14 @@ public class PlaybackHistoryTest {
             store.deleteServer(profile.id);
         }
         assertFalse("Playback leaked stream registrations", streamsLeaked);
+    }
+
+    private static View subtitleDialogLabel(String label) {
+        View dialog = ShadowDialog.getLatestDialog().getWindow().getDecorView();
+        ArrayList<View> matches = new ArrayList<>();
+        dialog.findViewsWithText(matches, label, View.FIND_VIEWS_WITH_TEXT);
+        assertEquals(1, matches.size());
+        return matches.get(0);
     }
 
     @Test public void expiredAndRestoredPlaybackResolveFreshStreamsAndKeepTheResumePosition() throws Exception {

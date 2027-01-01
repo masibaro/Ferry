@@ -386,7 +386,7 @@ public class PlayerActivity extends Activity {
                     subNames = found.names;
                     subUrls = found.urls;
                     subtitleButton.setVisibility(View.VISIBLE);
-                    int index = subtitleChoice == null ? preferredSubtitle()
+                    int index = subtitleChoice == null ? preferredSubtitle(source.title)
                             : java.util.Arrays.asList(subNames).indexOf(subtitleChoice);
                     selectSubtitle(index);
                 });
@@ -541,12 +541,16 @@ public class PlayerActivity extends Activity {
 
     // ------------------------------------------------------------ subtitles
 
-    private int preferredSubtitle() {
+    private int preferredSubtitle(String videoName) {
+        String prefix = InAppStream.subtitlePrefix(videoName);
+        int firstMatch = -1;
         for (int i = 0; i < subNames.length; i++) {
             String n = subNames[i].toLowerCase(Locale.ROOT);
+            if (!n.startsWith(prefix)) continue;
+            if (firstMatch < 0) firstMatch = i;
             if (n.contains(".ko") || n.contains("kor") || n.contains("한글") || n.contains("한국")) return i;
         }
-        return 0;
+        return firstMatch;
     }
 
     private void selectSubtitle(final int index) {

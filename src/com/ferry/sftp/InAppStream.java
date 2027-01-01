@@ -105,16 +105,20 @@ final class InAppStream {
         return new Source(client, media, App.STREAMS.registerGroup(client, Collections.singletonList(media)));
     }
 
+    static String subtitlePrefix(String videoName) {
+        int dot = videoName.lastIndexOf('.');
+        return (dot > 0 ? videoName.substring(0, dot) : videoName).toLowerCase(Locale.ROOT) + ".";
+    }
+
     private static List<RemoteEntry> findSubtitles(RemoteClient client, RemoteEntry media) throws IOException {
-        List<RemoteEntry> entries = new ArrayList<>();
-        int dot = media.name.lastIndexOf('.');
-        String base = (dot > 0 ? media.name.substring(0, dot) : media.name).toLowerCase(Locale.ROOT);
+        List<RemoteEntry> matching = new ArrayList<>();
+        List<RemoteEntry> other = new ArrayList<>();
+        String prefix = subtitlePrefix(media.name);
         for (RemoteEntry file : client.list(Paths.parent(media.path))) {
-            if (file.dir || !Subs.isSubtitle(file.name)
-                    || !file.name.toLowerCase(Locale.ROOT).startsWith(base + ".")) continue;
-            entries.add(file);
-            if (entries.size() == 32) break;
+            if (file.dir || !Subs.isSubtitle(file.name)) continue;
+            (file.name.toLowerCase(Locale.ROOT).startsWith(prefix) ? matching : other).add(file);
         }
-        return entries;
+        matching.addAll(other);
+        return matching;
     }
 }
