@@ -895,7 +895,7 @@ public class PlayerActivity extends Activity {
 
     private int swipeSeekTarget(float offset, int duration) {
         int start = swipeStart < 0 ? video.getCurrentPosition() : swipeStart;
-        long seconds = Math.round(-offset / (double) Ui.dp(SWIPE_DP_PER_SECOND));
+        long seconds = Math.round(offset / (double) Ui.dp(SWIPE_DP_PER_SECOND));
         return seekTarget(start, seconds * 1000, duration);
     }
 
