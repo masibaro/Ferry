@@ -346,7 +346,7 @@ public class GalleryActivity extends Activity {
                 if (!sliding) translate(offset, offset < 0 ? 1 : -1);
             }
 
-            @Override public void release(int direction) {
+            @Override public void release(int direction, float offset) {
                 if (direction == 0) {
                     if (!sliding) {
                         int side = image.getTranslationX() < 0 ? 1 : -1;

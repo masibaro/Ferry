@@ -51,6 +51,7 @@ import java.util.Locale;
 public class PlayerActivity extends Activity {
     private static final String ACTION_TOGGLE = "com.ferry.sftp.PIP_TOGGLE";
     private static final int SEEK_BACK_MS = -5000, SEEK_FORWARD_MS = 15000;
+    private static final int SWIPE_DP_PER_SECOND = 10;
     private static final int[] COLORS = {0xFFFFFFFF, 0xFFFFE066, 0xFF7DE3FF, 0xFF8CF59B, 0xFFFF9FD0};
     private static final String[] COLOR_NAMES = {"흰색", "노란색", "하늘색", "초록색", "분홍색"};
 
@@ -217,20 +218,21 @@ public class PlayerActivity extends Activity {
                     swipePreview.setVisibility(View.GONE);
                     return;
                 }
-                int target = seekTarget(swipeStart, offset > 0 ? SEEK_FORWARD_MS : SEEK_BACK_MS, duration);
+                int target = swipeSeekTarget(offset, duration);
                 if (target == swipeTarget) return;
                 swipeTarget = target;
-                swipePreview.setText(PlaybackHistory.time(target));
+                int seconds = target / 1000;
+                int delta = seconds - swipeStart / 1000;
+                swipePreview.setText(String.format(Locale.ROOT, "%02d:%02d:%02d (%+d초)",
+                        seconds / 3600, seconds / 60 % 60, seconds % 60, delta));
                 swipePreview.setVisibility(View.VISIBLE);
             }
 
-            @Override public void release(int direction) {
-                int target = swipeTarget;
+            @Override public void release(int direction, float offset) {
+                int duration = prepared && !isPip() ? video.getDuration() : 0;
+                int target = direction == 0 || duration <= 0 ? -1 : swipeSeekTarget(offset, duration);
                 clearSwipePreview();
-                if (direction == 0) return;
-                if (target < 0) {
-                    seekBy(direction < 0 ? SEEK_FORWARD_MS : SEEK_BACK_MS);
-                } else {
+                if (target >= 0) {
                     video.seekTo(target);
                     showPlaybackControls();
                 }
@@ -891,8 +893,14 @@ public class PlayerActivity extends Activity {
         showPlaybackControls();
     }
 
-    private static int seekTarget(int position, int delta, int duration) {
-        return (int) Math.max(0, Math.min(duration, (long) position + delta));
+    private int swipeSeekTarget(float offset, int duration) {
+        int start = swipeStart < 0 ? video.getCurrentPosition() : swipeStart;
+        long seconds = Math.round(-offset / (double) Ui.dp(SWIPE_DP_PER_SECOND));
+        return seekTarget(start, seconds * 1000, duration);
+    }
+
+    private static int seekTarget(int position, long delta, int duration) {
+        return (int) Math.max(0, Math.min(duration, position + delta));
     }
 
     private void clearSwipePreview() {

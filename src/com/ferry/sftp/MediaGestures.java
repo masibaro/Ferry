@@ -8,7 +8,7 @@ final class MediaGestures implements View.OnTouchListener {
     interface Paging {
         boolean hasPage(int direction);
         void drag(float offset);
-        void release(int direction);
+        void release(int direction, float offset);
     }
 
     private final View viewport, media;
@@ -103,12 +103,12 @@ final class MediaGestures implements View.OnTouchListener {
                 int direction = distance < 0 ? 1 : -1;
                 boolean swipe = !multi && !pan && paging != null && (horizontal || !moved)
                         && Math.abs(distance) >= swipeThreshold() && Math.abs(distance) > Math.abs(py - downY) * 1.25f;
-                if (swipe && paging.hasPage(direction)) paging.release(direction);
-                else if (horizontal && paging != null) paging.release(0);
+                if (swipe && paging.hasPage(direction)) paging.release(direction, distance);
+                else if (horizontal && paging != null) paging.release(0, 0);
                 else if (!multi && !moved && !swipe && tap != null) tap.run();
                 break;
             case MotionEvent.ACTION_CANCEL:
-                if (horizontal && paging != null) paging.release(0);
+                if (horizontal && paging != null) paging.release(0, 0);
                 break;
             default:
                 break;
