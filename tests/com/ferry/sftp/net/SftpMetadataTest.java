@@ -32,19 +32,36 @@ public class SftpMetadataTest {
         }
     }
 
-    @Test public void openingAStreamReleasesIdleMetadataWithoutReusingTheStreamChannel() throws Exception {
+    @Test public void openStreamBorrowsIdleChannelButMetadataCannotUseItUntilReleased() throws Exception {
         try (Client client = new Client(); RemoteClient.MetadataScope scope = client.reuseMetadataChannel()) {
             assertNull(client.stat("/missing"));
             try (InputStream input = client.open("/source", 0)) {
-                assertFalse(client.channels.get(0).isConnected());
-                assertEquals(2, client.channels.size());
+                assertEquals(1, client.channels.size());
                 assertNull(client.stat("/missing"));
-                assertEquals(3, client.channels.size());
-                assertTrue(client.channels.get(1).isConnected());
+                assertEquals(2, client.channels.size());
+                assertTrue(client.channels.get(0).isConnected());
                 assertEquals(42, input.read());
             }
-            assertFalse(client.channels.get(1).isConnected());
-            assertTrue(client.channels.get(2).isConnected());
+            assertFalse(client.channels.get(0).isConnected());
+            assertTrue(client.channels.get(1).isConnected());
+        }
+    }
+
+    @Test public void fullReadAndAcknowledgedUploadReturnChannelButCancelledUploadDoesNot() throws Exception {
+        try (Client client = new Client(); RemoteClient.MetadataScope scope = client.reuseMetadataChannel()) {
+            try (InputStream input = client.open("/source", 0)) {
+                assertEquals(42, input.read());
+                assertEquals(-1, input.read());
+            }
+            client.upload(new ByteArrayInputStream(new byte[]{42}), "/staged", bytes -> true);
+            assertNull(client.stat("/missing"));
+            assertEquals(1, client.channels.size());
+            assertEquals(1, client.channels.get(0).writes);
+            assertThrows(RemoteClient.Cancelled.class, () ->
+                    client.upload(new ByteArrayInputStream(new byte[]{42}), "/staged", bytes -> false));
+            assertFalse(client.channels.get(0).isConnected());
+            assertNull(client.stat("/missing"));
+            assertEquals(2, client.channels.size());
         }
     }
 
@@ -82,7 +99,7 @@ public class SftpMetadataTest {
 
     private static final class TestChannel extends ChannelSftp {
         boolean connected = true;
-        int renames;
+        int renames, writes;
 
         @Override public boolean isConnected() { return connected; }
         @Override public void disconnect() {
@@ -104,6 +121,12 @@ public class SftpMetadataTest {
         @Override public InputStream get(String path, SftpProgressMonitor monitor, long offset) {
             assertTrue(connected);
             return new ByteArrayInputStream(new byte[]{42});
+        }
+
+        @Override public void put(InputStream src, String path, SftpProgressMonitor monitor, int mode) {
+            assertTrue(connected);
+            writes++;
+            monitor.count(1);
         }
     }
 }

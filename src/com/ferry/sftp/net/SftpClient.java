@@ -181,11 +181,17 @@ public class SftpClient extends RemoteClient {
     private static final class MetadataBatch {
         Session session;
         ChannelSftp channel;
+        boolean discard;
 
         void release() {
             done(channel);
+            clear();
+        }
+
+        void clear() {
             channel = null;
             session = null;
+            discard = false;
         }
     }
 
@@ -197,13 +203,6 @@ public class SftpClient extends RemoteClient {
             metadata.remove();
             batch.release();
         };
-    }
-
-    private ChannelSftp channel() throws IOException {
-        // A copy may already need two streaming channels on servers with a low session limit.
-        MetadataBatch batch = metadata.get();
-        if (batch != null) batch.release();
-        return channel(null);
     }
 
     private ChannelSftp channel(MetadataBatch batch) throws IOException {
@@ -248,7 +247,30 @@ public class SftpClient extends RemoteClient {
             throw wrap(e);
         } finally {
             if (batch == null) done(c);
-            else if (!success) batch.release();
+            else if (!success || batch.discard) batch.release();
+        }
+    }
+
+    private final class DataChannel {
+        final MetadataBatch batch = metadata.get();
+        final ChannelSftp channel;
+        final Session owner;
+
+        DataChannel() throws IOException {
+            channel = channel(batch);
+            owner = batch == null ? null : batch.session;
+            // JSch cannot issue metadata requests while this channel owns an open file handle.
+            if (batch != null) batch.clear();
+        }
+
+        void release(boolean complete) {
+            if (complete && batch != null && metadata.get() == batch && batch.channel == null
+                    && session == owner && channel.isConnected()) {
+                batch.session = owner;
+                batch.channel = channel;
+            } else {
+                done(channel);
+            }
         }
     }
 
@@ -274,32 +296,17 @@ public class SftpClient extends RemoteClient {
 
     @Override
     public String home() throws IOException {
-        ChannelSftp c = channel();
-        try {
-            return c.getHome();
-        } catch (SftpException e) {
-            throw wrap(e);
-        } finally {
-            done(c);
-        }
+        return withMetadata(ChannelSftp::getHome);
     }
 
     @Override
     public String canonicalDirectory(String path) throws IOException {
-        ChannelSftp c = channel();
-        try {
-            return c.realpath(path);
-        } catch (SftpException e) {
-            throw wrap(e);
-        } finally {
-            done(c);
-        }
+        return withMetadata(c -> c.realpath(path));
     }
 
     @Override
     public List<RemoteEntry> list(String dir) throws IOException {
-        ChannelSftp c = channel();
-        try {
+        return withMetadata(c -> {
             List<RemoteEntry> out = new ArrayList<>();
             for (Object o : c.ls(literal(dir))) {
                 ChannelSftp.LsEntry e = (ChannelSftp.LsEntry) o;
@@ -308,11 +315,7 @@ public class SftpClient extends RemoteClient {
                 out.add(entry(c, Paths.join(dir, n), e.getAttrs()));
             }
             return out;
-        } catch (SftpException e) {
-            throw wrap(e);
-        } finally {
-            done(c);
-        }
+        });
     }
 
     @Override
@@ -342,7 +345,7 @@ public class SftpClient extends RemoteClient {
                 // Dangling links remain file entries and are never treated as directories for removal.
                 MetadataBatch batch = metadata.get();
                 if (e.id != ChannelSftp.SSH_FX_NO_SUCH_FILE && batch != null && batch.channel == channel) {
-                    batch.release();
+                    batch.discard = true;
                 }
             }
         }
@@ -351,14 +354,10 @@ public class SftpClient extends RemoteClient {
 
     @Override
     public void mkdir(String path) throws IOException {
-        ChannelSftp c = channel();
-        try {
+        withMetadata(c -> {
             c.mkdir(path);
-        } catch (SftpException e) {
-            throw wrap(e);
-        } finally {
-            done(c);
-        }
+            return null;
+        });
     }
 
     @Override
@@ -390,45 +389,64 @@ public class SftpClient extends RemoteClient {
 
     @Override
     public void deleteEmptyDir(String path) throws IOException {
-        ChannelSftp c = channel();
-        try {
+        withMetadata(c -> {
             c.rmdir(literal(path));
-        } catch (SftpException e) {
-            throw wrap(e);
-        } finally {
-            done(c);
-        }
+            return null;
+        });
     }
 
     @Override
     public InputStream open(String path, long offset) throws IOException {
-        final ChannelSftp c = channel();
+        DataChannel data = new DataChannel();
+        boolean opened = false;
         try {
-            InputStream in = c.get(literal(path), (SftpProgressMonitor) null, offset);
-            return new FilterInputStream(in) {
+            InputStream in = data.channel.get(literal(path), (SftpProgressMonitor) null, offset);
+            InputStream stream = new FilterInputStream(in) {
+                private boolean eof, closed;
+
+                @Override public int read() throws IOException {
+                    int n = super.read();
+                    if (n < 0) eof = true;
+                    return n;
+                }
+
+                @Override public int read(byte[] bytes, int off, int len) throws IOException {
+                    int n = super.read(bytes, off, len);
+                    if (n < 0) eof = true;
+                    return n;
+                }
+
                 @Override
                 public void close() throws IOException {
+                    if (closed) return;
+                    closed = true;
+                    boolean clean = false;
                     try {
                         super.close();
+                        clean = eof;
                     } catch (IOException ignored) {
                         // channel is torn down below regardless
                     } finally {
-                        c.disconnect();
+                        data.release(clean);
                     }
                 }
             };
+            opened = true;
+            return stream;
         } catch (SftpException e) {
-            done(c);
             throw wrap(e);
+        } finally {
+            if (!opened) data.release(false);
         }
     }
 
     @Override
     public void upload(InputStream in, String path, final Progress progress) throws IOException {
-        ChannelSftp c = channel();
+        DataChannel data = new DataChannel();
         final boolean[] cancelled = {false};
+        boolean complete = false;
         try {
-            c.put(in, literal(path), new SftpProgressMonitor() {
+            data.channel.put(in, literal(path), new SftpProgressMonitor() {
                 @Override public void init(int op, String src, String dest, long max) {}
                 @Override public boolean count(long count) {
                     if (progress != null && !progress.update(count)) {
@@ -440,11 +458,12 @@ public class SftpClient extends RemoteClient {
                 @Override public void end() {}
             }, ChannelSftp.OVERWRITE);
             if (cancelled[0]) throw new Cancelled();
+            complete = true;
         } catch (SftpException e) {
             if (cancelled[0]) throw new Cancelled();
             throw wrap(e);
         } finally {
-            done(c);
+            data.release(complete);
         }
     }
 

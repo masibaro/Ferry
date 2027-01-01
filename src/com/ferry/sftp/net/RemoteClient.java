@@ -253,10 +253,12 @@ public abstract class RemoteClient implements Closeable {
         if (replace != null && (replace.dir || replace.link || !target.equals(replace.path))) {
             throw new IOException("업로드는 확인한 일반 파일만 교체할 수 있어요");
         }
-        publish(dst, target, null, replace, progress, (staged, created) -> {
-            transfer(input, dst, staged, -1, progress, Paths.name(target), verifyContent, created);
-            verifyOriginal.write(target);
-        }, verifyDestination, () -> {});
+        try (MetadataScope ignored = dst.reuseMetadataChannel()) {
+            publish(dst, target, null, replace, progress, (staged, created) -> {
+                transfer(input, dst, staged, -1, progress, Paths.name(target), verifyContent, created);
+                verifyOriginal.write(target);
+            }, verifyDestination, () -> {});
+        }
     }
 
     public static void publishDirectory(RemoteClient dst, String target, Progress progress, Stage stage)
