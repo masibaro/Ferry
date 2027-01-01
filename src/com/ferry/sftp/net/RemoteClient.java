@@ -12,6 +12,16 @@ import java.util.function.Consumer;
 
 public abstract class RemoteClient implements Closeable {
 
+    interface MetadataScope extends AutoCloseable {
+        @Override void close();
+    }
+
+    private static final MetadataScope NO_METADATA_SCOPE = () -> {};
+
+    MetadataScope reuseMetadataChannel() {
+        return NO_METADATA_SCOPE;
+    }
+
     /** Receives byte deltas; return false to cancel the transfer. */
     public interface Progress {
         boolean update(long delta);
@@ -185,9 +195,11 @@ public abstract class RemoteClient implements Closeable {
                                   boolean moveByRename, RemoteEntry replace, Progress progress,
                                   Consumer<String> file, Runnable published, boolean verifyContent,
                                   Stage beforePublish) throws IOException {
-        publish(dst, target, moveByRename ? entry : null, replace, progress,
-                (staged, created) -> copyTree(src, entry, dst, staged, Paths.name(target), progress, file, verifyContent, created),
-                beforePublish, published);
+        try (MetadataScope ignored = moveByRename ? NO_METADATA_SCOPE : dst.reuseMetadataChannel()) {
+            publish(dst, target, moveByRename ? entry : null, replace, progress,
+                    (staged, created) -> copyTree(src, entry, dst, staged, Paths.name(target), progress, file, verifyContent, created),
+                    beforePublish, published);
+        }
     }
 
     private static MessageDigest digest() {

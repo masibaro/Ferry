@@ -29,6 +29,7 @@ public class SftpClient extends RemoteClient {
     private final Object connectionLock = new Object();
     private final Object sessionLock = new Object();
     private final AtomicInteger generation = new AtomicInteger();
+    private final ThreadLocal<MetadataBatch> metadata = new ThreadLocal<>();
     private JSch jsch;
     private volatile Session session, connectingSession;
 
@@ -177,16 +178,77 @@ public class SftpClient extends RemoteClient {
         return current != null && current.isConnected();
     }
 
+    private static final class MetadataBatch {
+        Session session;
+        ChannelSftp channel;
+
+        void release() {
+            done(channel);
+            channel = null;
+            session = null;
+        }
+    }
+
+    @Override MetadataScope reuseMetadataChannel() {
+        if (metadata.get() != null) return super.reuseMetadataChannel();
+        MetadataBatch batch = new MetadataBatch();
+        metadata.set(batch);
+        return () -> {
+            metadata.remove();
+            batch.release();
+        };
+    }
+
     private ChannelSftp channel() throws IOException {
+        // A copy may already need two streaming channels on servers with a low session limit.
+        MetadataBatch batch = metadata.get();
+        if (batch != null) batch.release();
+        return channel(null);
+    }
+
+    private ChannelSftp channel(MetadataBatch batch) throws IOException {
         if (!isConnected()) connect();
         Session current = session;
         if (current == null) throw new IOException("접속이 취소되었어요.");
+        if (batch != null) {
+            if (batch.session == current && batch.channel.isConnected()) return batch.channel;
+            batch.release();
+        }
         try {
-            ChannelSftp c = (ChannelSftp) current.openChannel("sftp");
-            c.connect(cfg.connectTimeoutMillis());
+            ChannelSftp c = openChannel(current);
+            if (batch != null) {
+                batch.session = current;
+                batch.channel = c;
+            }
             return c;
         } catch (JSchException e) {
             throw wrap(e);
+        }
+    }
+
+    ChannelSftp openChannel(Session current) throws JSchException {
+        ChannelSftp c = (ChannelSftp) current.openChannel("sftp");
+        c.connect(cfg.connectTimeoutMillis());
+        return c;
+    }
+
+    private interface MetadataOperation<T> {
+        T run(ChannelSftp channel) throws SftpException;
+    }
+
+    private <T> T withMetadata(MetadataOperation<T> operation) throws IOException {
+        MetadataBatch batch = metadata.get();
+        ChannelSftp c = channel(batch);
+        boolean success = false;
+        try {
+            T result = operation.run(c);
+            success = true;
+            return result;
+        } catch (SftpException e) {
+            throw wrap(e);
+        } finally {
+            if (batch == null) done(c);
+            else if (!success) batch.release();
         }
     }
 
@@ -255,18 +317,17 @@ public class SftpClient extends RemoteClient {
 
     @Override
     public RemoteEntry stat(String path) throws IOException {
-        ChannelSftp c = channel();
-        try {
-            return entry(c, path, c.lstat(literal(path)));
-        } catch (SftpException e) {
-            if (e.id == ChannelSftp.SSH_FX_NO_SUCH_FILE) return null;
-            throw wrap(e);
-        } finally {
-            done(c);
-        }
+        return withMetadata(c -> {
+            try {
+                return entry(c, path, c.lstat(literal(path)));
+            } catch (SftpException e) {
+                if (e.id == ChannelSftp.SSH_FX_NO_SUCH_FILE) return null;
+                throw e;
+            }
+        });
     }
 
-    private static RemoteEntry entry(ChannelSftp channel, String path, SftpATTRS attrs) {
+    private RemoteEntry entry(ChannelSftp channel, String path, SftpATTRS attrs) {
         RemoteEntry result = new RemoteEntry(Paths.name(path), path, attrs.isDir());
         result.link = attrs.isLink();
         result.size = attrs.getSize();
@@ -277,8 +338,12 @@ public class SftpClient extends RemoteClient {
                 SftpATTRS target = channel.stat(literal(path));
                 result.dir = target.isDir();
                 result.size = target.getSize();
-            } catch (SftpException ignored) {
+            } catch (SftpException e) {
                 // Dangling links remain file entries and are never treated as directories for removal.
+                MetadataBatch batch = metadata.get();
+                if (e.id != ChannelSftp.SSH_FX_NO_SUCH_FILE && batch != null && batch.channel == channel) {
+                    batch.release();
+                }
             }
         }
         return result;
@@ -298,14 +363,10 @@ public class SftpClient extends RemoteClient {
 
     @Override
     public void rename(String from, String to) throws IOException {
-        ChannelSftp c = channel();
-        try {
+        withMetadata(c -> {
             c.rename(literal(from), literal(to));
-        } catch (SftpException e) {
-            throw wrap(e);
-        } finally {
-            done(c);
-        }
+            return null;
+        });
     }
 
     @Override public boolean supportsTimestamps() { return true; }
@@ -313,26 +374,18 @@ public class SftpClient extends RemoteClient {
     @Override public void setModificationTime(String path, long millis) throws IOException {
         long seconds = millis / 1000;
         if (millis < 0 || seconds > 0xffffffffL) throw new IOException("SFTP 수정 시간 범위를 벗어났어요.");
-        ChannelSftp c = channel();
-        try {
+        withMetadata(c -> {
             c.setMtime(literal(path), (int) seconds);
-        } catch (SftpException e) {
-            throw wrap(e);
-        } finally {
-            done(c);
-        }
+            return null;
+        });
     }
 
     @Override
     public void deleteFile(String path) throws IOException {
-        ChannelSftp c = channel();
-        try {
+        withMetadata(c -> {
             c.rm(literal(path));
-        } catch (SftpException e) {
-            throw wrap(e);
-        } finally {
-            done(c);
-        }
+            return null;
+        });
     }
 
     @Override
