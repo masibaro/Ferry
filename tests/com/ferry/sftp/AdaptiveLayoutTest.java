@@ -5,6 +5,7 @@ import static org.junit.Assert.*;
 import android.content.ClipboardManager;
 import android.content.Intent;
 import android.graphics.Insets;
+import android.media.AudioManager;
 import android.os.SystemClock;
 import android.view.MotionEvent;
 import android.view.View;
@@ -172,6 +173,63 @@ public class AdaptiveLayoutTest {
         }
     }
 
+    @Test public void videoVerticalSwipesAdjustOnlyTheLevelOnTheStartingSide() throws Exception {
+        Intent intent = new Intent().putExtra(InAppStream.SERVER, Server.LOCAL_ID)
+                .putExtra(InAppStream.PATH, "/movie.mp4");
+        try (var controller = Robolectric.buildActivity(PlayerActivity.class, intent).create()) {
+            PlayerActivity activity = controller.get();
+            View root = (View) value(activity, "root");
+            TextView preview = (TextView) value(activity, "swipePreview");
+            VideoView video = (VideoView) value(activity, "video");
+            AudioManager audio = activity.getSystemService(AudioManager.class);
+            int stream = AudioManager.STREAM_MUSIC;
+            int middle = (audio.getStreamMinVolume(stream) + audio.getStreamMaxVolume(stream)) / 2;
+            audio.setStreamVolume(stream, middle, 0);
+            ReaderBrightness.apply(activity, .5f);
+            field(activity, "prepared").setBoolean(activity, true);
+            field(activity, "videoW").setInt(activity, 600);
+            field(activity, "videoH").setInt(activity, 800);
+            org.robolectric.Shadows.shadowOf(video).setDuration(30000);
+            video.seekTo(10000);
+            layout(root, 600, 800);
+
+            touch(root, MotionEvent.ACTION_DOWN, .4f, .7f);
+            touch(root, MotionEvent.ACTION_MOVE, .55f, .45f);
+            assertEquals("밝기 75%", preview.getText().toString());
+            assertEquals(.75f, activity.getWindow().getAttributes().screenBrightness, .001f);
+            assertEquals(middle, audio.getStreamVolume(stream));
+            touch(root, MotionEvent.ACTION_UP, .55f, .45f);
+            assertEquals(View.GONE, preview.getVisibility());
+            touch(root, MotionEvent.ACTION_DOWN, .25f, .2f);
+            touch(root, MotionEvent.ACTION_MOVE, .25f, .45f);
+            touch(root, MotionEvent.ACTION_UP, .25f, .45f);
+            assertEquals(.5f, activity.getWindow().getAttributes().screenBrightness, .001f);
+
+            touch(root, MotionEvent.ACTION_DOWN, .75f, .75f);
+            touch(root, MotionEvent.ACTION_MOVE, .75f, .25f);
+            assertTrue(preview.getText().toString().startsWith("볼륨 "));
+            assertTrue(audio.getStreamVolume(stream) > middle);
+            touch(root, MotionEvent.ACTION_UP, .75f, .25f);
+            touch(root, MotionEvent.ACTION_DOWN, .75f, .2f);
+            touch(root, MotionEvent.ACTION_MOVE, .75f, .95f);
+            touch(root, MotionEvent.ACTION_UP, .75f, .95f);
+            assertTrue(audio.getStreamVolume(stream) < middle);
+            assertEquals(.5f, activity.getWindow().getAttributes().screenBrightness, .001f);
+            assertEquals(10000, video.getCurrentPosition());
+
+            MediaGestures gestures = (MediaGestures) value(activity, "gestures");
+            Field zoom = MediaGestures.class.getDeclaredField("zoom");
+            zoom.setAccessible(true);
+            zoom.setFloat(gestures, 2f);
+            touch(root, MotionEvent.ACTION_DOWN, .25f, .6f);
+            touch(root, MotionEvent.ACTION_MOVE, .25f, .4f);
+            touch(root, MotionEvent.ACTION_UP, .25f, .4f);
+            assertTrue(video.getTranslationY() < 0);
+            assertEquals(.5f, activity.getWindow().getAttributes().screenBrightness, .001f);
+            assertEquals(View.GONE, preview.getVisibility());
+        }
+    }
+
     @Test public void videoSwipesSeekWithinTheCurrentFile() throws Exception {
         Intent intent = new Intent().putExtra(InAppStream.SERVER, Server.LOCAL_ID)
                 .putExtra(InAppStream.PATH, "/movie.mp4");
@@ -316,8 +374,12 @@ public class AdaptiveLayoutTest {
     }
 
     private static void touch(View view, int action, float x) {
+        touch(view, action, x, .5f);
+    }
+
+    private static void touch(View view, int action, float x, float y) {
         long time = SystemClock.uptimeMillis();
-        MotionEvent event = MotionEvent.obtain(time, time, action, view.getWidth() * x, view.getHeight() / 2f, 0);
+        MotionEvent event = MotionEvent.obtain(time, time, action, view.getWidth() * x, view.getHeight() * y, 0);
         try {
             assertTrue(view.dispatchTouchEvent(event));
         } finally {

@@ -17,6 +17,7 @@ import android.graphics.Point;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.Icon;
 import android.net.Uri;
+import android.media.AudioManager;
 import android.media.MediaPlayer;
 import android.media.PlaybackParams;
 import android.os.Build;
@@ -242,7 +243,7 @@ public class PlayerActivity extends Activity {
             if (!prepared) return;
             if (controls.getVisibility() == View.VISIBLE) hidePlaybackControls();
             else showPlaybackControls();
-        });
+        }, new PlaybackLevelDrag());
         gestureArea.setOnTouchListener(gestures);
         root.addView(gestureArea, new FrameLayout.LayoutParams(-1, -1));
 
@@ -906,6 +907,54 @@ public class PlayerActivity extends Activity {
     private void clearSwipePreview() {
         swipeStart = swipeTarget = -1;
         swipePreview.setVisibility(View.GONE);
+    }
+
+    private final class PlaybackLevelDrag implements MediaGestures.VerticalDrag {
+        private boolean brightness;
+        private float brightnessStart;
+        private AudioManager audio;
+        private int volumeStart, minVolume, maxVolume, volume;
+
+        @Override public boolean start(boolean left) {
+            if (!prepared || isPip()) return false;
+            brightness = left;
+            if (left) {
+                brightnessStart = ReaderBrightness.current(PlayerActivity.this);
+                return true;
+            }
+            audio = getSystemService(AudioManager.class);
+            if (audio == null || audio.isVolumeFixed()) return false;
+            minVolume = audio.getStreamMinVolume(AudioManager.STREAM_MUSIC);
+            maxVolume = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+            volume = volumeStart = audio.getStreamVolume(AudioManager.STREAM_MUSIC);
+            return maxVolume > minVolume;
+        }
+
+        @Override public void change(float fraction) {
+            if (!prepared || isPip()) return;
+            String label;
+            int percent;
+            if (brightness) {
+                label = "밝기";
+                percent = Math.round(100 * ReaderBrightness.apply(PlayerActivity.this, brightnessStart + fraction));
+            } else {
+                label = "볼륨";
+                int target = Math.max(minVolume, Math.min(maxVolume,
+                        Math.round(volumeStart + fraction * (maxVolume - minVolume))));
+                if (target != volume) {
+                    audio.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0);
+                    volume = audio.getStreamVolume(AudioManager.STREAM_MUSIC);
+                }
+                percent = Math.round(100f * (volume - minVolume) / (maxVolume - minVolume));
+            }
+            String text = label + " " + percent + "%";
+            if (!text.contentEquals(swipePreview.getText())) swipePreview.setText(text);
+            swipePreview.setVisibility(View.VISIBLE);
+        }
+
+        @Override public void end() {
+            clearSwipePreview();
+        }
     }
 
     private void updateControls() {

@@ -52,7 +52,7 @@ final class ReaderBrightness {
                             candidate = false;
                             if (Math.abs(dy) > dx * 1.25f) {
                                 adjusting = true;
-                                start = current();
+                                start = current(activity);
                                 MotionEvent cancel = MotionEvent.obtain(event);
                                 cancel.setAction(MotionEvent.ACTION_CANCEL);
                                 if (!reader.onTouch(view, cancel)) view.onTouchEvent(cancel);
@@ -84,19 +84,27 @@ final class ReaderBrightness {
         };
     }
 
-    private float current() {
+    static float current(Activity activity) {
         float value = activity.getWindow().getAttributes().screenBrightness;
         return value >= 0 ? value
                 : Settings.System.getInt(activity.getContentResolver(), Settings.System.SCREEN_BRIGHTNESS, 128) / 255f;
     }
 
     private void set(float value) {
-        WindowManager.LayoutParams params = activity.getWindow().getAttributes();
-        params.screenBrightness = Math.max(.01f, Math.min(1f, value));
-        activity.getWindow().setAttributes(params);
-        indicator.setText("밝기 " + Math.round(params.screenBrightness * 100) + "%");
+        float brightness = apply(activity, value);
+        indicator.setText("밝기 " + Math.round(brightness * 100) + "%");
         indicator.setVisibility(View.VISIBLE);
         indicator.removeCallbacks(hide);
         indicator.postDelayed(hide, 850);
+    }
+
+    static float apply(Activity activity, float value) {
+        WindowManager.LayoutParams params = activity.getWindow().getAttributes();
+        float brightness = Math.max(.01f, Math.min(1f, value));
+        if (params.screenBrightness != brightness) {
+            params.screenBrightness = brightness;
+            activity.getWindow().setAttributes(params);
+        }
+        return brightness;
     }
 }
